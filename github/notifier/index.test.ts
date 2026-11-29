@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, before, describe, it, mock } from 'node:test';
 import type { Context, SQSEvent } from 'aws-lambda';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
+import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 const MASTODON_URL = 'https://mastodon.example';
 
@@ -15,6 +16,7 @@ process.env.MASTODON_ACCESS_TOKEN = 'dummy';
 process.env.PUSHOVER_USER_KEY = 'dummy';
 process.env.PUSHOVER_APP_TOKEN = 'dummy';
 process.env.BEDROCK_MODEL_ID = 'dummy';
+process.env.STATE_TABLE_NAME = 'github-state';
 
 let handler: typeof import('./index.js').handler;
 
@@ -37,11 +39,14 @@ interface Fakes {
   readme: () => Promise<Response>;
   // Bedrock の応答の本文（JSON の文字列）
   bedrock: () => Promise<string>;
+  dynamodb: () => Promise<void>;
 }
 
 interface Result {
   statuses: string[];
   readmes: string[];
+  // DynamoDB に書き足した投稿の記録
+  posts: { entryId: string; post: Record<string, unknown>; }[];
   warnings: string[];
 }
 
@@ -65,9 +70,10 @@ const extractReadme = (command: InvokeModelCommand): string => {
 };
 
 const run = async (entry: Entry, fakes: Partial<Fakes> = {}): Promise<Result> => {
-  const result: Result = { statuses: [], readmes: [], warnings: [] };
+  const result: Result = { statuses: [], readmes: [], posts: [], warnings: [] };
   const readme = fakes.readme ?? (async () => new Response('# README'));
   const bedrock = fakes.bedrock ?? (async () => claudeResponse('紹介文'));
+  const dynamodb = fakes.dynamodb ?? (async () => {});
 
   mock.method(console, 'info', () => {});
   mock.method(console, 'warn', (...args: unknown[]) => {
@@ -90,6 +96,16 @@ const run = async (entry: Entry, fakes: Partial<Fakes> = {}): Promise<Result> =>
   mock.method(BedrockRuntimeClient.prototype, 'send', async (command: InvokeModelCommand) => {
     result.readmes.push(extractReadme(command));
     return { body: new TextEncoder().encode(await bedrock()) };
+  });
+
+  mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: UpdateCommand) => {
+    await dynamodb();
+    assert.equal(command.input.TableName, 'github-state');
+    result.posts.push({
+      entryId: command.input.Key!.entry_id as string,
+      post: command.input.ExpressionAttributeValues![':post'] as Record<string, unknown>,
+    });
+    return {};
   });
 
   // eslint-disable-next-line @typescript-eslint/naming-convention -- SQS のイベントのフィールド名に合わせる
@@ -302,5 +318,69 @@ describe('紹介文を作れないときは紹介なしで投稿する', () => {
     // eslint-disable-next-line @typescript-eslint/naming-convention -- Bedrock の Anthropic Messages API のフィールド名に合わせる
     const result = await run(STAR, { bedrock: async () => JSON.stringify({ stop_reason: 'end_turn' }) });
     assertWithoutIntroduction(result, 'unexpected-error');
+  });
+});
+
+describe('投稿の記録', () => {
+  // 投稿の時刻は実行のたびに変わるため、数値であることだけを確かめて取り除く
+  const postsOf = (result: Result): { entryId: string; post: Record<string, unknown>; }[] =>
+    result.posts.map(({ entryId, post }) => {
+      const { posted_at: postedAt, ...rest } = post;
+      assert.equal(typeof postedAt, 'number');
+      return { entryId, post: rest };
+    });
+
+  it('投稿したら、タイトル・URL・README を記録する', async () => {
+    const result = await run(STAR);
+    assert.deepEqual(postsOf(result), [{
+      entryId: STAR.entryId,
+      post: { title: STAR.entryTitle, url: STAR.entryUrl, source: '# README' },
+    }]);
+  });
+
+  it('紹介文の対象でないイベントは、README なしで記録する', async () => {
+    const entry = { ...STAR, entryId: 'tag:github.com,2008:CreateEvent/1' };
+    const result = await run(entry);
+    assert.deepEqual(postsOf(result), [{
+      entryId: entry.entryId,
+      post: { title: STAR.entryTitle, url: STAR.entryUrl },
+    }]);
+  });
+
+  it('started following のイベントは、投稿に使った URL を記録する', async () => {
+    const entry = { ...STAR, entryId: 'tag:github.com,2008:FollowEvent/1', entryTitle: 'alice started following bob' };
+    const result = await run(entry);
+    assert.deepEqual(postsOf(result), [{
+      entryId: entry.entryId,
+      post: { title: entry.entryTitle, url: 'https://github.com/alice' },
+    }]);
+  });
+
+  it('紹介文を作れなくても、取得した README は記録する', async () => {
+    const result = await run(STAR, { bedrock: async () => { throw new Error('ThrottlingException'); } });
+    assert.deepEqual(postsOf(result), [{
+      entryId: STAR.entryId,
+      post: { title: STAR.entryTitle, url: STAR.entryUrl, source: '# README' },
+    }]);
+  });
+
+  it('BEDROCK_ENABLED が false なら、README なしで記録する', async () => {
+    process.env.BEDROCK_ENABLED = 'false';
+    const result = await run(STAR);
+    assert.deepEqual(postsOf(result), [{
+      entryId: STAR.entryId,
+      post: { title: STAR.entryTitle, url: STAR.entryUrl },
+    }]);
+  });
+
+  it('投稿しないイベントは記録しない', async () => {
+    const result = await run({ ...STAR, entryId: 'tag:github.com,2008:pr_merged/1' });
+    assert.deepEqual(result.posts, []);
+  });
+
+  it('記録に失敗しても、投稿は成功として扱う', async () => {
+    const result = await run(STAR, { dynamodb: async () => { throw new Error('ProvisionedThroughputExceededException'); } });
+    assert.deepEqual(result.statuses, [withIntroduction('紹介文')]);
+    assert.ok(result.warnings.some((warning) => warning.includes('Failed to record post')));
   });
 });

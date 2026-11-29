@@ -36,6 +36,7 @@ jobs:
           node-version-file: ".tool-versions"
           cache: npm
           cache-dependency-path: |
+            digest/package-lock.json
             github/notifier/package-lock.json
             github/subscriber/package-lock.json
             hatebu/notifier/package-lock.json
@@ -56,6 +57,7 @@ jobs:
           node-version-file: ".tool-versions"
           cache: npm
           cache-dependency-path: |
+            digest/package-lock.json
             github/notifier/package-lock.json
             github/subscriber/package-lock.json
             hatebu/notifier/package-lock.json

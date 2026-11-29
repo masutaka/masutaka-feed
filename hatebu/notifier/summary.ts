@@ -2,14 +2,17 @@ import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedroc
 import { randomUUID } from 'node:crypto';
 import { fetchArticleText, UnsafeUrlError } from './article';
 
+// article は、取得できていれば要約を作れなくても返す。ダイジェストの材料にするため。
+// unreadable-article で返さないのは、モデルが読み取れないとした本文は、ダイジェストの材料にもならないため
 export type SummaryResult =
-  | { ok: true; summary: string; }
+  | { ok: true; summary: string; article: string; }
   | {
     ok: false;
     reason:
       'article-fetch-failed' | 'bedrock-disabled' | 'bedrock-failed' | 'invalid-output' |
       'no-article' | 'unreadable-article' | 'unsafe-url';
     detail: unknown;
+    article?: string;
   };
 
 // モデル ID をコードに書かないのは、template.yaml の Mappings で IAM ポリシーと同じモデルにするため
@@ -83,7 +86,7 @@ export const generateSummary = async (url: string, title: string): Promise<Summa
   try {
     response = await summarize(title, article);
   } catch (error) {
-    return { ok: false, reason: 'bedrock-failed', detail: error };
+    return { ok: false, reason: 'bedrock-failed', detail: error, article };
   }
 
   // end_turn 以外を使わないのは、max_tokens で途切れた文や、refusal で断られた文のため。
@@ -93,9 +96,9 @@ export const generateSummary = async (url: string, title: string): Promise<Summa
     return { ok: false, reason: 'unreadable-article', detail: url };
   }
   if (response.stop_reason !== 'end_turn' || !isValidSummary(summary)) {
-    return { ok: false, reason: 'invalid-output', detail: response };
+    return { ok: false, reason: 'invalid-output', detail: response, article };
   }
-  return { ok: true, summary };
+  return { ok: true, summary, article };
 };
 
 /* eslint-disable @typescript-eslint/naming-convention -- Bedrock の Anthropic Messages API のフィールド名に合わせる */

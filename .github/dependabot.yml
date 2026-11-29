@@ -12,6 +12,7 @@ updates:
       default-days: 7
   - package-ecosystem: "npm"
     directories:
+      - "/digest"
       - "/github/notifier"
       - "/github/subscriber"
       - "/hatebu/notifier"

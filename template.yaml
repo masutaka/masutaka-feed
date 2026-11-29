@@ -5,7 +5,7 @@ Description: Managed by AWS SAM
 Parameters:
   BedrockEnabled:
     Type: String
-    Description: "Whether Notifier functions invoke Bedrock"
+    Description: "Whether Notifier and Digest functions invoke Bedrock"
     AllowedValues: ["true", "false"]
   GitHubFeedUrl:
     Type: String
@@ -44,9 +44,9 @@ Parameters:
 
 Mappings:
   Bedrock:
-    # Notifier の関数で文を作るモデル。GitHubNotifierFunction ではリポジトリの紹介文を、HatebuNotifierFunction では記事の要約を作る
+    # Bedrock で使うモデル。GitHubNotifierFunction ではリポジトリの紹介文を、HatebuNotifierFunction では記事の要約を、DigestFunction ではダイジェストの総括を作る
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html
-    Notifier:
+    Default:
       ModelId: anthropic.claude-haiku-4-5-20251001-v1:0
 
 # More info about Globals: https://github.com/aws/serverless-application-model/blob/master/docs/globals.rst
@@ -82,6 +82,19 @@ Resources:
       Target:
         Arn: !GetAtt HatebuFeedSubscriberFunction.Arn
         RoleArn: !GetAtt HatebuFeedSchedulerRole.Arn
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: "ENABLED"
+  DigestScheduler:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: digest-schedule
+      Description: Invokes DigestFunction every morning
+      ScheduleExpression: "cron(0 7 * * ? *)"
+      ScheduleExpressionTimezone: Asia/Tokyo
+      Target:
+        Arn: !GetAtt DigestFunction.Arn
+        RoleArn: !GetAtt DigestSchedulerRole.Arn
       FlexibleTimeWindow:
         Mode: "OFF"
       State: "ENABLED"
@@ -125,6 +138,25 @@ Resources:
               - Effect: Allow
                 Action: lambda:InvokeFunction
                 Resource: !GetAtt HatebuFeedSubscriberFunction.Arn
+  DigestSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Allows EventBridge Scheduler to invoke DigestFunction
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaInvokePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt DigestFunction.Arn
 
   # Feed Subscriber Lambda Functions
   GitHubFeedSubscriberFunction:
@@ -264,7 +296,7 @@ Resources:
           BEDROCK_ENABLED: !Ref BedrockEnabled
           BEDROCK_MODEL_ID: !Sub
             - "global.${ModelId}"
-            - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+            - ModelId: !FindInMap [Bedrock, Default, ModelId]
           ITEM_TITLE_IGNORE_REGEXP: !Ref GithubTitleIgnoreRegexp
           ITEM_URL_IGNORE_REGEXP: !Ref GithubUrlIgnoreRegexp
           ITEM_TITLE_PUSHOVER_REGEXP: !Ref GithubTitlePushoverRegexp
@@ -272,8 +304,11 @@ Resources:
           PUSHOVER_USER_KEY: !Ref PushoverUserKey
           MASTODON_URL: !Ref MastodonUrl
           MASTODON_ACCESS_TOKEN: !Ref MastodonAccessToken
+          STATE_TABLE_NAME: !Ref GitHubStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBWritePolicy:
+            TableName: !Ref GitHubStateTable
   HatebuNotifierFunction:
     Type: AWS::Serverless::Function # More info about Function Resource: https://github.com/awslabs/serverless-application-model/blob/master/versions/2016-10-31.md#awsserverlessfunction
     Metadata:
@@ -299,20 +334,58 @@ Resources:
           BEDROCK_ENABLED: !Ref BedrockEnabled
           BEDROCK_MODEL_ID: !Sub
             - "global.${ModelId}"
-            - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+            - ModelId: !FindInMap [Bedrock, Default, ModelId]
           PUSHOVER_APP_TOKEN: !Ref PushoverAppToken
           PUSHOVER_USER_KEY: !Ref PushoverUserKey
           MASTODON_URL: !Ref MastodonUrl
           MASTODON_ACCESS_TOKEN: !Ref MastodonAccessToken
+          STATE_TABLE_NAME: !Ref HatebuStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBWritePolicy:
+            TableName: !Ref HatebuStateTable
+
+  # Digest Lambda Function
+  DigestFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2020
+        Sourcemap: false
+        EntryPoints:
+          - index.ts
+    Properties:
+      CodeUri: digest/
+      # Globals の60秒より延ばすのは、1日分の投稿をまとめて渡す Bedrock の呼び出しに、digest/overview.ts で90秒まで待つため
+      # Scan と SNS の時間制限と合わせた115秒を、digest/index.ts でこの時間に収めている
+      Timeout: 150 # seconds
+      Description: Daily digest Lambda function
+      Environment:
+        Variables:
+          BEDROCK_ENABLED: !Ref BedrockEnabled
+          BEDROCK_MODEL_ID: !Sub
+            - "global.${ModelId}"
+            - ModelId: !FindInMap [Bedrock, Default, ModelId]
+          DIGEST_TOPIC_ARN: !Ref DigestTopic
+          GITHUB_STATE_TABLE_NAME: !Ref GitHubStateTable
+          HATEBU_STATE_TABLE_NAME: !Ref HatebuStateTable
+      Policies:
+        - !Ref BedrockInvokeModelPolicy
+        - DynamoDBReadPolicy:
+            TableName: !Ref GitHubStateTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref HatebuStateTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt DigestTopic.TopicName
 
   # Global cross-Region inference に必要な3つの ARN だけを許可する
   # https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html
   BedrockInvokeModelPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
-      Description: Allows Notifier functions to invoke the Bedrock model via Global cross-Region inference
+      Description: Allows Notifier and Digest functions to invoke the Bedrock model via Global cross-Region inference
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -321,7 +394,7 @@ Resources:
             Action: bedrock:InvokeModel
             Resource: !Sub
               - "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${ModelId}"
-              - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+              - ModelId: !FindInMap [Bedrock, Default, ModelId]
             Condition:
               StringEquals:
                 aws:RequestedRegion: !Ref AWS::Region
@@ -330,25 +403,25 @@ Resources:
             Action: bedrock:InvokeModel
             Resource: !Sub
               - "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ModelId}"
-              - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+              - ModelId: !FindInMap [Bedrock, Default, ModelId]
             Condition:
               StringEquals:
                 aws:RequestedRegion: !Ref AWS::Region
                 bedrock:InferenceProfileArn: !Sub
                   - "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${ModelId}"
-                  - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+                  - ModelId: !FindInMap [Bedrock, Default, ModelId]
           - Sid: GrantGlobalCrisInferenceProfileGlobalModelAccess
             Effect: Allow
             Action: bedrock:InvokeModel
             Resource: !Sub
               - "arn:${AWS::Partition}:bedrock:::foundation-model/${ModelId}"
-              - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+              - ModelId: !FindInMap [Bedrock, Default, ModelId]
             Condition:
               StringEquals:
                 aws:RequestedRegion: unspecified
                 bedrock:InferenceProfileArn: !Sub
                   - "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${ModelId}"
-                  - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+                  - ModelId: !FindInMap [Bedrock, Default, ModelId]
 
   # CloudWatch Logs Log Groups
   GitHubFeedSubscriberLogGroup:
@@ -370,6 +443,11 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub /aws/lambda/${HatebuNotifierFunction}
+      RetentionInDays: 400
+  DigestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${DigestFunction}
       RetentionInDays: 400
 
   # Feed Subscriber Alarms
@@ -410,6 +488,30 @@ Resources:
       Period: 900 # 15 minutes
       Statistic: Sum
       Threshold: 0
+      TreatMissingData: ignore
+
+  # Digest Alarm
+  # EventBridge Scheduler からの非同期の呼び出しは、失敗すると Lambda が2回まで再試行する（MaximumRetryAttempts のデフォルト）。
+  # 再試行で送れたときは通知しないよう、3回とも失敗したときだけ通知する
+  # https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-retain-records.html
+  DigestErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmActions:
+        - !Ref LambdaAlarmTopic
+      AlarmDescription: Digest was not published after all retries
+      AlarmName: digest-errors
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      DatapointsToAlarm: 1
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DigestFunction
+      EvaluationPeriods: 1
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Period: 3600 # 1 hour
+      Statistic: Sum
+      Threshold: 3
       TreatMissingData: ignore
 
   # Dead Letter Queue Alarms
@@ -516,7 +618,8 @@ Resources:
                     ["AWS/Lambda", "Invocations", "FunctionName", "${GitHubFeedSubscriberFunction}", { "stat": "Sum", "region": "${AWS::Region}", "label": "GitHubFeedSubscriber" }],
                     ["AWS/Lambda", "Invocations", "FunctionName", "${GitHubNotifierFunction}", { "stat": "Sum", "region": "${AWS::Region}", "label": "GitHubNotifier" }],
                     ["AWS/Lambda", "Invocations", "FunctionName", "${HatebuFeedSubscriberFunction}", { "stat": "Sum", "region": "${AWS::Region}", "label": "HatebuFeedSubscriber" }],
-                    ["AWS/Lambda", "Invocations", "FunctionName", "${HatebuNotifierFunction}", { "stat": "Sum", "region": "${AWS::Region}", "label": "HatebuNotifier" }]
+                    ["AWS/Lambda", "Invocations", "FunctionName", "${HatebuNotifierFunction}", { "stat": "Sum", "region": "${AWS::Region}", "label": "HatebuNotifier" }],
+                    ["AWS/Lambda", "Invocations", "FunctionName", "${DigestFunction}", { "stat": "Sum", "region": "${AWS::Region}", "label": "Digest" }]
                   ]
                 }
               },
@@ -533,7 +636,8 @@ Resources:
                     ["AWS/Lambda", "Errors", "FunctionName", "${GitHubFeedSubscriberFunction}", { "stat": "Sum", "label": "GitHubFeedSubscriber" }],
                     ["AWS/Lambda", "Errors", "FunctionName", "${GitHubNotifierFunction}", { "stat": "Sum", "label": "GitHubNotifier" }],
                     ["AWS/Lambda", "Errors", "FunctionName", "${HatebuFeedSubscriberFunction}", { "stat": "Sum", "label": "HatebuFeedSubscriber" }],
-                    ["AWS/Lambda", "Errors", "FunctionName", "${HatebuNotifierFunction}", { "stat": "Sum", "label": "HatebuNotifier" }]
+                    ["AWS/Lambda", "Errors", "FunctionName", "${HatebuNotifierFunction}", { "stat": "Sum", "label": "HatebuNotifier" }],
+                    ["AWS/Lambda", "Errors", "FunctionName", "${DigestFunction}", { "stat": "Sum", "label": "Digest" }]
                   ]
                 }
               },
@@ -550,7 +654,8 @@ Resources:
                     ["AWS/Lambda", "Duration", "FunctionName", "${GitHubFeedSubscriberFunction}", { "label": "GitHubFeedSubscriber" }],
                     ["AWS/Lambda", "Duration", "FunctionName", "${GitHubNotifierFunction}", { "label": "GitHubNotifier" }],
                     ["AWS/Lambda", "Duration", "FunctionName", "${HatebuFeedSubscriberFunction}", { "label": "HatebuFeedSubscriber" }],
-                    ["AWS/Lambda", "Duration", "FunctionName", "${HatebuNotifierFunction}", { "label": "HatebuNotifier" }]
+                    ["AWS/Lambda", "Duration", "FunctionName", "${HatebuNotifierFunction}", { "label": "HatebuNotifier" }],
+                    ["AWS/Lambda", "Duration", "FunctionName", "${DigestFunction}", { "label": "Digest" }]
                   ]
                 }
               },
@@ -567,7 +672,8 @@ Resources:
                     ["AWS/Lambda", "Throttles", "FunctionName", "${GitHubFeedSubscriberFunction}", { "stat": "Sum", "label": "GitHubFeedSubscriber" }],
                     ["AWS/Lambda", "Throttles", "FunctionName", "${GitHubNotifierFunction}", { "stat": "Sum", "label": "GitHubNotifier" }],
                     ["AWS/Lambda", "Throttles", "FunctionName", "${HatebuFeedSubscriberFunction}", { "stat": "Sum", "label": "HatebuFeedSubscriber" }],
-                    ["AWS/Lambda", "Throttles", "FunctionName", "${HatebuNotifierFunction}", { "stat": "Sum", "label": "HatebuNotifier" }]
+                    ["AWS/Lambda", "Throttles", "FunctionName", "${HatebuNotifierFunction}", { "stat": "Sum", "label": "HatebuNotifier" }],
+                    ["AWS/Lambda", "Throttles", "FunctionName", "${DigestFunction}", { "stat": "Sum", "label": "Digest" }]
                   ]
                 }
               },
@@ -604,7 +710,7 @@ Resources:
               {
                 "type": "metric", "x": 0, "y": 30, "width": 12, "height": 6,
                 "properties": {
-                  "title": "DynamoDB / PutItem cumulative count",
+                  "title": "DynamoDB / UpdateItem cumulative count",
                   "view": "timeSeries",
                   "stacked": false,
                   "region": "${AWS::Region}",
@@ -612,9 +718,9 @@ Resources:
                   "legend": { "position": "bottom" },
                   "metrics": [
                     [{ "expression": "RUNNING_SUM(m1)", "label": "github", "id": "e1" }],
-                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${GitHubStateTable}", "Operation", "PutItem", { "stat": "SampleCount", "id": "m1", "visible": false }],
+                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${GitHubStateTable}", "Operation", "UpdateItem", { "stat": "SampleCount", "id": "m1", "visible": false }],
                     [{ "expression": "RUNNING_SUM(m2)", "label": "hatebu", "id": "e2" }],
-                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${HatebuStateTable}", "Operation", "PutItem", { "stat": "SampleCount", "id": "m2", "visible": false }]
+                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${HatebuStateTable}", "Operation", "UpdateItem", { "stat": "SampleCount", "id": "m2", "visible": false }]
                   ],
                   "yAxis": { "left": { "label": "Count", "showUnits": false } }
                 }
@@ -622,7 +728,7 @@ Resources:
               {
                 "type": "metric", "x": 12, "y": 30, "width": 12, "height": 6,
                 "properties": {
-                  "title": "Bedrock / Invocations and Errors Sum / Notifiers",
+                  "title": "Bedrock / Invocations and Errors Sum",
                   "view": "timeSeries",
                   "stacked": false,
                   "region": "${AWS::Region}",
@@ -639,7 +745,7 @@ Resources:
               {
                 "type": "metric", "x": 0, "y": 36, "width": 12, "height": 6,
                 "properties": {
-                  "title": "Bedrock / Tokens Sum / Notifiers",
+                  "title": "Bedrock / Tokens Sum",
                   "view": "timeSeries",
                   "stacked": false,
                   "region": "${AWS::Region}",
@@ -650,10 +756,20 @@ Resources:
                     ["AWS/Bedrock", "OutputTokenCount", "ModelId", "global.${ModelId}", { "stat": "Sum", "label": "Output" }]
                   ]
                 }
+              },
+              {
+                "type": "metric", "x": 12, "y": 36, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Lambda / Errors / Digest",
+                  "view": "timeSeries",
+                  "stacked": false,
+                  "region": "${AWS::Region}",
+                  "annotations": { "alarms": ["${DigestErrorAlarm.Arn}"] }
+                }
               }
             ]
           }
-        - ModelId: !FindInMap [Bedrock, Notifier, ModelId]
+        - ModelId: !FindInMap [Bedrock, Default, ModelId]
 
   # SNS Topic for Lambda Alarms
   # Note: SNS Subscription (email) is manually configured via AWS Console
@@ -697,6 +813,15 @@ Resources:
                 aws:SourceAccount: !Ref AWS::AccountId
               ArnLike:
                 aws:SourceArn: !Sub "arn:${AWS::Partition}:budgets::${AWS::AccountId}:*"
+
+  # SNS Topic for Digest
+  # Note: SNS Subscription (email) is manually configured via AWS Console
+  # lambda-alarms と分けるのは、メールを振り分けやすくするため
+  DigestTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: digest
+      DisplayName: Masutaka Feed Digest
 
   # Budget
   # Bedrock の費用が想定を超えたら気づけるようにする。専用の AWS アカウントのため、アカウント全体の費用を対象にする

@@ -4,6 +4,7 @@ import { AddressInfo, BlockList, IPVersion } from 'node:net';
 import { after, afterEach, before, beforeEach, describe, it, mock } from 'node:test';
 import type { Context, SQSEvent } from 'aws-lambda';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
+import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 const MASTODON_URL = 'https://mastodon.example';
 
@@ -11,6 +12,7 @@ const MASTODON_URL = 'https://mastodon.example';
 process.env.MASTODON_URL = MASTODON_URL;
 process.env.MASTODON_ACCESS_TOKEN = 'dummy';
 process.env.BEDROCK_MODEL_ID = 'dummy';
+process.env.STATE_TABLE_NAME = 'hatebu-state';
 
 let handler: typeof import('./index.js').handler;
 
@@ -43,6 +45,7 @@ afterEach(() => {
 });
 
 interface Entry {
+  entryId: string;
   entryAuthor: string;
   entryComment: string;
   entryTitle: string;
@@ -54,11 +57,14 @@ interface Options {
   bedrock?: () => Promise<string>;
   // 私的 IP の拒否から外すアドレス。テストの記事はループバックのサーバーから返すため
   allowedAddresses?: string[];
+  dynamodb?: () => Promise<void>;
 }
 
 interface Result {
   statuses: string[];
   materials: string[];
+  // DynamoDB に書き足した投稿の記録
+  posts: { entryId: string; post: Record<string, unknown>; }[];
   warnings: string[];
 }
 
@@ -70,6 +76,7 @@ const html = (body: string, contentType = 'text/html; charset=utf-8'): ArticleHa
 const articleUrl = (path = '/article'): string => `http://localhost:${port}${path}`;
 
 const entryOf = (overrides: Partial<Entry> = {}): Entry => ({
+  entryId: 'https://b.hatena.ne.jp/someone/1',
   entryAuthor: 'someone',
   entryComment: '',
   entryTitle: '記事のタイトル',
@@ -98,8 +105,9 @@ const allowAddresses = (addresses: string[]): void => {
 };
 
 const run = async (entry: Entry, options: Options = {}): Promise<Result> => {
-  const result: Result = { statuses: [], materials: [], warnings: [] };
+  const result: Result = { statuses: [], materials: [], posts: [], warnings: [] };
   const bedrock = options.bedrock ?? (async () => claudeResponse('要約'));
+  const dynamodb = options.dynamodb ?? (async () => {});
   allowAddresses(options.allowedAddresses ?? ['127.0.0.1', '::1']);
 
   mock.method(console, 'info', () => {});
@@ -120,6 +128,16 @@ const run = async (entry: Entry, options: Options = {}): Promise<Result> => {
   mock.method(BedrockRuntimeClient.prototype, 'send', async (command: InvokeModelCommand) => {
     result.materials.push(extractMaterial(command));
     return { body: new TextEncoder().encode(await bedrock()) };
+  });
+
+  mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: UpdateCommand) => {
+    await dynamodb();
+    assert.equal(command.input.TableName, 'hatebu-state');
+    result.posts.push({
+      entryId: command.input.Key!.entry_id as string,
+      post: command.input.ExpressionAttributeValues![':post'] as Record<string, unknown>,
+    });
+    return {};
   });
 
   // eslint-disable-next-line @typescript-eslint/naming-convention -- SQS のイベントのフィールド名に合わせる
@@ -429,5 +447,54 @@ describe('要約を作れないときは要約なしで投稿する', () => {
     // eslint-disable-next-line @typescript-eslint/naming-convention -- Bedrock の Anthropic Messages API のフィールド名に合わせる
     const result = await run(entryOf(), { bedrock: async () => JSON.stringify({ stop_reason: 'end_turn' }) });
     assertWithoutSummary(result, 'unexpected-error');
+  });
+});
+
+describe('投稿の記録', () => {
+  // 投稿の時刻は実行のたびに変わるため、数値であることだけを確かめて取り除く
+  const postsOf = (result: Result): { entryId: string; post: Record<string, unknown>; }[] =>
+    result.posts.map(({ entryId, post }) => {
+      const { posted_at: postedAt, ...rest } = post;
+      assert.equal(typeof postedAt, 'number');
+      return { entryId, post: rest };
+    });
+
+  const postOf = (entry: Entry, source?: string): Record<string, unknown> => ({
+    author: entry.entryAuthor,
+    comment: entry.entryComment,
+    title: entry.entryTitle,
+    url: entry.entryUrl,
+    ...(source !== undefined && { source }),
+  });
+
+  it('コメントがなければ、記事の本文も記録する', async () => {
+    const entry = entryOf();
+    const result = await run(entry);
+    assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry, '本文') }]);
+  });
+
+  it('コメントがあれば、本文なしで記録する', async () => {
+    const entry = entryOf({ entryComment: 'コメント' });
+    const result = await run(entry);
+    assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry) }]);
+  });
+
+  it('要約を作れなくても、取得した本文は記録する', async () => {
+    const entry = entryOf();
+    const result = await run(entry, { bedrock: async () => { throw new Error('ThrottlingException'); } });
+    assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry, '本文') }]);
+  });
+
+  it('BEDROCK_ENABLED が false なら、本文なしで記録する', async () => {
+    process.env.BEDROCK_ENABLED = 'false';
+    const entry = entryOf();
+    const result = await run(entry);
+    assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry) }]);
+  });
+
+  it('記録に失敗しても、投稿は成功として扱う', async () => {
+    const result = await run(entryOf(), { dynamodb: async () => { throw new Error('ProvisionedThroughputExceededException'); } });
+    assert.deepEqual(result.statuses, [withSummary('要約')]);
+    assert.ok(result.warnings.some((warning) => warning.includes('Failed to record post')));
   });
 });

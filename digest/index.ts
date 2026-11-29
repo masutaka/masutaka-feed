@@ -1,0 +1,166 @@
+/* eslint-disable @typescript-eslint/naming-convention -- DynamoDB・SNS の API と、テーブルの属性名に合わせる */
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { PublishCommand, SNSClient } from '@aws-sdk/client-sns';
+import { generateOverview, Material, OverviewResult } from './overview';
+
+// github/notifier/index.ts の Post と合わせること
+interface GitHubPost {
+  posted_at: number;
+  title: string;
+  url: string;
+  source?: string;
+}
+
+// hatebu/notifier/index.ts の Post と合わせること
+interface HatebuPost {
+  posted_at: number;
+  author: string;
+  comment: string;
+  title: string;
+  url: string;
+  source?: string;
+}
+
+// 手動実行のときだけ date（YYYY-MM-DD）で対象日を指定する。EventBridge Scheduler からは指定せず、前日を対象にする
+interface DigestEvent {
+  date?: string;
+}
+
+interface Period {
+  // YYYY-MM-DD（JST）
+  date: string;
+  // epoch 秒。end は含まない
+  start: number;
+  end: number;
+}
+
+const GITHUB_STATE_TABLE_NAME = process.env.GITHUB_STATE_TABLE_NAME!;
+const HATEBU_STATE_TABLE_NAME = process.env.HATEBU_STATE_TABLE_NAME!;
+const DIGEST_TOPIC_ARN = process.env.DIGEST_TOPIC_ARN!;
+
+const JST_OFFSET_SECONDS = 9 * 60 * 60;
+const DAY_SECONDS = 24 * 60 * 60;
+
+// Subscriber と Notifier の ttl（30日）と合わせること
+const RETENTION_SECONDS = 30 * DAY_SECONDS;
+
+// Bedrock（digest/overview.ts の90秒）と合わせて115秒にし、Lambda の Timeout（150秒）に収める。
+// 収めるのは、Lambda 全体がタイムアウトすると、一覧だけで送るフォールバックも働かないため
+const SCAN_TIMEOUT_MS = 15_000;
+const SNS_TIMEOUT_MS = 10_000;
+
+const dynamoClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const snsClient = new SNSClient({});
+
+export const handler = async (event: DigestEvent | undefined): Promise<void> => {
+  const period = periodOf(event?.date, new Date());
+  console.info('Starting digest for', period);
+
+  const [githubPosts, hatebuPosts] = await Promise.all([
+    scanPosts<GitHubPost>(GITHUB_STATE_TABLE_NAME, period),
+    scanPosts<HatebuPost>(HATEBU_STATE_TABLE_NAME, period),
+  ]);
+
+  // 0件でも送るのは、ダイジェストが動いて届いていることを、メールが来ることで確かめるため
+  const overview = githubPosts.length === 0 && hatebuPosts.length === 0 ? undefined : await overviewOf([
+    ...githubPosts.map((post): Material => ({ service: 'GitHub', title: post.title, url: post.url, source: post.source })),
+    ...hatebuPosts.map((post): Material => ({
+      service: 'はてなブックマーク', title: post.title, url: post.url, comment: post.comment, source: post.source,
+    })),
+  ]);
+
+  await snsClient.send(new PublishCommand({
+    TopicArn: DIGEST_TOPIC_ARN,
+    // 件名に日本語を使わないのは、SNS が ASCII の文字しか受け付けないため
+    Subject: `masutaka-feed digest ${period.date}`,
+    Message: buildMessage(period, githubPosts, hatebuPosts, overview),
+  }), { abortSignal: AbortSignal.timeout(SNS_TIMEOUT_MS) });
+  console.info(`Published digest: ${githubPosts.length} GitHub posts, ${hatebuPosts.length} Hatebu posts`);
+};
+
+const periodStartingAt = (start: number): Period => ({
+  date: new Date((start + JST_OFFSET_SECONDS) * 1000).toISOString().slice(0, 10),
+  start,
+  end: start + DAY_SECONDS,
+});
+
+const periodOf = (date: string | undefined, now: Date): Period => {
+  const nowSeconds = now.getTime() / 1000;
+  const todayStart = Math.floor((nowSeconds + JST_OFFSET_SECONDS) / DAY_SECONDS) * DAY_SECONDS - JST_OFFSET_SECONDS;
+  if (date === undefined) {
+    return periodStartingAt(todayStart - DAY_SECONDS);
+  }
+
+  const start = Date.parse(`${date}T00:00:00+09:00`) / 1000;
+  // 日付に戻して比べるのは、2026-02-30 のような実在しない日付が、別の日として解釈されるため
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(start) || periodStartingAt(start).date !== date) {
+    throw new Error(`Invalid date: ${date}`);
+  }
+  // 今日と未来を断るのは、途中までの分や0件を、その日のダイジェストとして送らないため
+  if (start >= todayStart) {
+    throw new Error(`Invalid date (not before today): ${date}`);
+  }
+  // TTL より前を断るのは、消えた分が欠けたダイジェストを、その日のものとして送らないため
+  if (start < nowSeconds - RETENTION_SECONDS) {
+    throw new Error(`Invalid date (older than the TTL): ${date}`);
+  }
+  return periodStartingAt(start);
+};
+
+// 件数が少ないため、インデックスを作らずに Scan で絞り込む
+const scanPosts = async <T extends { posted_at: number; }>(tableName: string, period: Period): Promise<T[]> => {
+  const posts: T[] = [];
+  let exclusiveStartKey: Record<string, unknown> | undefined;
+  // ページ送りの全体にかける
+  const abortSignal = AbortSignal.timeout(SCAN_TIMEOUT_MS);
+
+  do {
+    const response = await dynamoClient.send(new ScanCommand({
+      TableName: tableName,
+      ProjectionExpression: 'post',
+      FilterExpression: 'post.posted_at >= :start AND post.posted_at < :end',
+      ExpressionAttributeValues: { ':start': period.start, ':end': period.end },
+      ExclusiveStartKey: exclusiveStartKey,
+    }), { abortSignal });
+    posts.push(...(response.Items ?? []).map((item) => item.post as T));
+    exclusiveStartKey = response.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  return posts.sort((a, b) => a.posted_at - b.posted_at);
+};
+
+// 総括を作れなくても、一覧だけで送る
+const overviewOf = async (materials: Material[]): Promise<string | undefined> => {
+  let result: OverviewResult;
+  try {
+    result = await generateOverview(materials);
+  } catch (error) {
+    // 応答の形が想定と違うなど、generateOverview で拾えなかった例外でも一覧だけで送る
+    console.warn('Publishing without overview (unexpected-error):', error);
+    return undefined;
+  }
+  if (!result.ok) {
+    console.warn(`Publishing without overview (${result.reason}):`, result.detail);
+    return undefined;
+  }
+  return result.overview;
+};
+
+const buildMessage = (
+  period: Period,
+  githubPosts: GitHubPost[],
+  hatebuPosts: HatebuPost[],
+  overview: string | undefined,
+): string => {
+  const githubLines = githubPosts.map((post) => `- ${post.title}\n  ${post.url}`);
+  const hatebuLines = hatebuPosts.map((post) =>
+    `- ${`id:${post.author} ${post.comment} > ${post.title}`.replace(/ +/g, ' ')}\n  ${post.url}`);
+
+  return [
+    `${period.date} のダイジェスト（GitHub ${githubPosts.length}件、はてなブックマーク ${hatebuPosts.length}件）`,
+    ...(overview !== undefined ? [`✨ AI による総括\n${overview}`] : []),
+    ...(githubLines.length > 0 ? [`■ GitHub\n${githubLines.join('\n')}`] : []),
+    ...(hatebuLines.length > 0 ? [`■ はてなブックマーク\n${hatebuLines.join('\n')}`] : []),
+  ].join('\n\n') + '\n';
+};

@@ -1,5 +1,5 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { createHash } from 'node:crypto';
 import Parser from 'rss-parser'; // eslint-disable-line @typescript-eslint/naming-convention
@@ -114,17 +114,21 @@ const processNewEntry = async (
   }
 };
 
+// PutItem にしないのは、SQS に送った後に書くため、先に動いた Notifier が書き足した属性を消してしまうため
 const markAsProcessed = async (entryId: string, item: GitHubFeedItem, tableName: string): Promise<void> => {
   const now = Math.floor(Date.now() / 1000);
   try {
-    await dynamoClient.send(new PutCommand({
+    await dynamoClient.send(new UpdateCommand({
       TableName: tableName,
-      Item: {
-        entry_id: entryId,
-        processed_at: now,
-        entry_data: item,
-        ttl: now + (30 * 24 * 60 * 60)  // 30日後に削除
-      }
+      Key: { entry_id: entryId },
+      UpdateExpression: 'SET processed_at = :processedAt, entry_data = :entryData, #ttl = :ttl',
+      // ttl は DynamoDB の予約語のため
+      ExpressionAttributeNames: { '#ttl': 'ttl' },
+      ExpressionAttributeValues: {
+        ':processedAt': now,
+        ':entryData': item,
+        ':ttl': now + (30 * 24 * 60 * 60),  // 30日後に削除。github/notifier/index.ts の POST_TTL_SECONDS と合わせること
+      },
     }));
   } catch (error) {
     console.error(`Error marking entry ${entryId} as processed:`, error);
