@@ -44,7 +44,7 @@ Parameters:
 
 Mappings:
   Bedrock:
-    # 文を作るモデル。GitHubNotifierFunction ではリポジトリの紹介文を、HatebuNotifierFunction では記事の要約を、DigestFunction ではダイジェストの総括を作る
+    # Bedrock で使うモデル。GitHubNotifierFunction ではリポジトリの紹介文を、HatebuNotifierFunction では記事の要約を、DigestFunction ではダイジェストの総括を作る
     # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html
     Default:
       ModelId: anthropic.claude-haiku-4-5-20251001-v1:0
