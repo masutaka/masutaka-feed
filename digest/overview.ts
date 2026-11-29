@@ -25,9 +25,12 @@ const BEDROCK_MODEL_ID = process.env.BEDROCK_MODEL_ID!;
 // 費用の参考値（Claude API の単価を仮定。Bedrock の単価は確かめていない）
 // - 1試行は「入力トークン × $1/MTok + 出力トークン × $5/MTok」（Claude Haiku 4.5）。
 //   1日18件・1件あたり4,000トークンとすると、入力7.2万トークンと出力2,000トークンで約 $0.08
-// - 1件あたりの本文は SOURCE_MAX_LENGTH で切り、1件が入力を占めないようにする。全体の長さには上限を設けない。
-//   件数が多くてモデルの上限を超えたら、Bedrock の呼び出しが失敗して一覧だけで送る
+// - 1件あたりの本文は SOURCE_MAX_LENGTH で切り、1件が入力を占めないようにする
+// - 本文の合計は SOURCE_TOTAL_MAX_LENGTH までにし、件数が多い日もモデルの入力の上限（20万トークン）を超えないようにする。
+//   日本語を1字1トークンとし、タイトル・URL・コメントとシステムプロンプト、出力の BEDROCK_MAX_TOKENS の分を残す。
+//   本文の長さによらず均等に割るのは、短い本文が残した分を配り直すより単純なため
 const SOURCE_MAX_LENGTH = 4_000;
+const SOURCE_TOTAL_MAX_LENGTH = 150_000;
 const BEDROCK_MAX_TOKENS = 2_000;
 const BEDROCK_MAX_ATTEMPTS = 2;
 
@@ -73,13 +76,18 @@ export const generateOverview = async (materials: Material[]): Promise<OverviewR
   return { ok: true, overview };
 };
 
-const formatMaterial = (material: Material, index: number): string => [
+const formatMaterial = (material: Material, index: number, sourceMaxLength: number): string => [
   `## ${index + 1}. ${material.service}`,
   `タイトル: ${material.title}`,
   `URL: ${material.url}`,
   ...(material.comment ? [`コメント: ${material.comment}`] : []),
-  ...(material.source !== undefined ? ['本文:', [...material.source].slice(0, SOURCE_MAX_LENGTH).join('')] : []),
+  ...(material.source !== undefined ? ['本文:', [...material.source].slice(0, sourceMaxLength).join('')] : []),
 ].join('\n');
+
+const sourceMaxLengthOf = (materials: Material[]): number => {
+  const count = materials.filter((material) => material.source !== undefined).length;
+  return Math.min(SOURCE_MAX_LENGTH, Math.floor(SOURCE_TOTAL_MAX_LENGTH / count));
+};
 
 /* eslint-disable @typescript-eslint/naming-convention -- Bedrock の Anthropic Messages API のフィールド名に合わせる */
 interface ClaudeResponse {
@@ -89,6 +97,7 @@ interface ClaudeResponse {
 
 const summarize = async (materials: Material[]): Promise<ClaudeResponse> => {
   const tag = `posts-${randomUUID()}`;
+  const sourceMaxLength = sourceMaxLengthOf(materials);
 
   const body = {
     anthropic_version: 'bedrock-2023-05-31',
@@ -98,7 +107,7 @@ const summarize = async (materials: Material[]): Promise<ClaudeResponse> => {
     system: buildSystemPrompt(tag),
     messages: [{
       role: 'user',
-      content: `<${tag}>\n${materials.map(formatMaterial).join('\n\n')}\n</${tag}>`,
+      content: `<${tag}>\n${materials.map((material, index) => formatMaterial(material, index, sourceMaxLength)).join('\n\n')}\n</${tag}>`,
     }],
   };
   /* eslint-enable @typescript-eslint/naming-convention */
