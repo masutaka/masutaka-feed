@@ -272,8 +272,11 @@ Resources:
           PUSHOVER_USER_KEY: !Ref PushoverUserKey
           MASTODON_URL: !Ref MastodonUrl
           MASTODON_ACCESS_TOKEN: !Ref MastodonAccessToken
+          STATE_TABLE_NAME: !Ref GitHubStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBWritePolicy:
+            TableName: !Ref GitHubStateTable
   HatebuNotifierFunction:
     Type: AWS::Serverless::Function # More info about Function Resource: https://github.com/awslabs/serverless-application-model/blob/master/versions/2016-10-31.md#awsserverlessfunction
     Metadata:
@@ -304,8 +307,11 @@ Resources:
           PUSHOVER_USER_KEY: !Ref PushoverUserKey
           MASTODON_URL: !Ref MastodonUrl
           MASTODON_ACCESS_TOKEN: !Ref MastodonAccessToken
+          STATE_TABLE_NAME: !Ref HatebuStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBWritePolicy:
+            TableName: !Ref HatebuStateTable
 
   # Global cross-Region inference に必要な3つの ARN だけを許可する
   # https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html

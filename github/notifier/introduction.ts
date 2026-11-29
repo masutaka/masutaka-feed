@@ -11,12 +11,14 @@ export interface Repository {
   name: string;
 }
 
+// readme は、取得できていれば紹介文を作れなくても返す。ダイジェストの材料にするため
 export type IntroductionResult =
-  | { ok: true; introduction: string; }
+  | { ok: true; introduction: string; readme: string; }
   | {
     ok: false;
     reason: 'bedrock-disabled' | 'no-readme' | 'readme-fetch-failed' | 'bedrock-failed' | 'invalid-output';
     detail: unknown;
+    readme?: string;
   };
 
 // IAM ポリシーと同じモデルにするため、template.yaml の Mappings から渡す
@@ -99,16 +101,16 @@ export const generateIntroduction = async (repository: Repository): Promise<Intr
   try {
     response = await summarize(repository, readme);
   } catch (error) {
-    return { ok: false, reason: 'bedrock-failed', detail: error };
+    return { ok: false, reason: 'bedrock-failed', detail: error, readme };
   }
 
   // max_tokens で途切れた文や、refusal で断られた文は使わない。
   // 「。」はプロンプトで指示しても付くことがあるため、ここでも取り除く
   const introduction = extractText(response).trim().replace(/。$/u, '');
   if (response.stop_reason !== 'end_turn' || !isValidIntroduction(introduction)) {
-    return { ok: false, reason: 'invalid-output', detail: response };
+    return { ok: false, reason: 'invalid-output', detail: response, readme };
   }
-  return { ok: true, introduction };
+  return { ok: true, introduction, readme };
 };
 
 // README.md がないか、HTML コメントを除くと中身がなければ undefined を返す

@@ -127,7 +127,7 @@ const markAsProcessed = async (entryId: string, item: GitHubFeedItem, tableName:
       ExpressionAttributeValues: {
         ':processedAt': now,
         ':entryData': item,
-        ':ttl': now + (30 * 24 * 60 * 60),  // 30日後に削除
+        ':ttl': now + (30 * 24 * 60 * 60),  // 30日後に削除。github/notifier/index.ts の POST_TTL_SECONDS と合わせること
       },
     }));
   } catch (error) {
