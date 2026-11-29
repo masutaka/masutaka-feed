@@ -66,6 +66,8 @@ interface Result {
   // DynamoDB に書き足した投稿の記録
   posts: { entryId: string; post: Record<string, unknown>; }[];
   warnings: string[];
+  // 記事・Mastodon・DynamoDB を呼んだ順
+  calls: ('article' | 'mastodon' | 'dynamodb')[];
 }
 
 const html = (body: string, contentType = 'text/html; charset=utf-8'): ArticleHandler => (_request, response) => {
@@ -105,10 +107,16 @@ const allowAddresses = (addresses: string[]): void => {
 };
 
 const run = async (entry: Entry, options: Options = {}): Promise<Result> => {
-  const result: Result = { statuses: [], materials: [], posts: [], warnings: [] };
+  const result: Result = { statuses: [], materials: [], posts: [], warnings: [], calls: [] };
   const bedrock = options.bedrock ?? (async () => claudeResponse('要約'));
   const dynamodb = options.dynamodb ?? (async () => {});
   allowAddresses(options.allowedAddresses ?? ['127.0.0.1', '::1']);
+
+  const originalArticleHandler = articleHandler;
+  articleHandler = (request, response) => {
+    result.calls.push('article');
+    originalArticleHandler(request, response);
+  };
 
   mock.method(console, 'info', () => {});
   mock.method(console, 'warn', (...args: unknown[]) => {
@@ -118,6 +126,7 @@ const run = async (entry: Entry, options: Options = {}): Promise<Result> => {
   mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
     const request = new Request(input);
     if (request.url.startsWith(`${MASTODON_URL}/`)) {
+      result.calls.push('mastodon');
       result.statuses.push(((await request.json()) as { status: string; }).status);
       return Response.json({ id: '1' });
     }
@@ -131,6 +140,7 @@ const run = async (entry: Entry, options: Options = {}): Promise<Result> => {
   });
 
   mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: UpdateCommand) => {
+    result.calls.push('dynamodb');
     await dynamodb();
     assert.equal(command.input.TableName, 'hatebu-state');
     result.posts.push({
@@ -473,10 +483,45 @@ describe('投稿の記録', () => {
     assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry, '本文') }]);
   });
 
-  it('コメントがあれば、本文なしで記録する', async () => {
-    const entry = entryOf({ entryComment: 'コメント' });
-    const result = await run(entry);
-    assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry) }]);
+  describe('コメントがあるとき', () => {
+    const commented = (): Entry => entryOf({ entryComment: 'コメント' });
+
+    it('要約は作らずに、記事の本文を記録する', async () => {
+      const entry = commented();
+      const result = await run(entry);
+      assert.deepEqual(result.materials, []);
+      assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry, '本文') }]);
+    });
+
+    it('Mastodon に投稿してから記事を取得し、記録する', async () => {
+      const result = await run(commented());
+      assert.deepEqual(result.calls, ['mastodon', 'article', 'dynamodb']);
+    });
+
+    it('記事を取得できなければ、本文なしで記録する', async () => {
+      articleHandler = (_request, response) => {
+        response.writeHead(500);
+        response.end();
+      };
+      const entry = commented();
+      const result = await run(entry);
+      assert.deepEqual(result.statuses, [`[B!] id:someone コメント > 記事のタイトル ${entry.entryUrl}`]);
+      assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry) }]);
+    });
+
+    it('取得してはいけない URL なら、本文なしで記録する', async () => {
+      const entry = commented();
+      const result = await run(entry, { allowedAddresses: [] });
+      assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry) }]);
+    });
+
+    it('BEDROCK_ENABLED が false なら記事を取得せず、本文なしで記録する', async () => {
+      process.env.BEDROCK_ENABLED = 'false';
+      const entry = commented();
+      const result = await run(entry);
+      assert.deepEqual(result.calls, ['mastodon', 'dynamodb']);
+      assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry) }]);
+    });
   });
 
   it('要約を作れなくても、取得した本文は記録する', async () => {
