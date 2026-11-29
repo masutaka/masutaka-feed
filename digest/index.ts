@@ -39,11 +39,10 @@ const GITHUB_STATE_TABLE_NAME = process.env.GITHUB_STATE_TABLE_NAME!;
 const HATEBU_STATE_TABLE_NAME = process.env.HATEBU_STATE_TABLE_NAME!;
 const DIGEST_TOPIC_ARN = process.env.DIGEST_TOPIC_ARN!;
 
-const JST_OFFSET_SECONDS = 9 * 60 * 60;
-const DAY_SECONDS = 24 * 60 * 60;
+const TIME_ZONE = 'Asia/Tokyo';
 
 // Subscriber と Notifier の ttl（30日）と合わせること
-const RETENTION_SECONDS = 30 * DAY_SECONDS;
+const RETENTION_SECONDS = 30 * 24 * 60 * 60;
 
 // Bedrock（digest/overview.ts の90秒）と合わせて115秒にし、Lambda の Timeout（150秒）に収める。
 // 収めるのは、Lambda 全体がタイムアウトすると、一覧だけで送るフォールバックも働かないため
@@ -79,33 +78,44 @@ export const handler = async (event: DigestEvent | undefined): Promise<void> => 
   console.info(`Published digest: ${githubPosts.length} GitHub posts, ${hatebuPosts.length} Hatebu posts`);
 };
 
-const periodStartingAt = (start: number): Period => ({
-  date: new Date((start + JST_OFFSET_SECONDS) * 1000).toISOString().slice(0, 10),
-  start,
-  end: start + DAY_SECONDS,
+const epochSecondsOf = (date: Temporal.PlainDate): number =>
+  date.toZonedDateTime(TIME_ZONE).epochMilliseconds / 1000;
+
+const periodOfDate = (date: Temporal.PlainDate): Period => ({
+  date: date.toString(),
+  start: epochSecondsOf(date),
+  end: epochSecondsOf(date.add({ days: 1 })),
 });
 
+// Temporal.Now を使わないのは、テストの mock.timers が Date しか差し替えられないため
 const periodOf = (date: string | undefined, now: Date): Period => {
-  const nowSeconds = now.getTime() / 1000;
-  const todayStart = Math.floor((nowSeconds + JST_OFFSET_SECONDS) / DAY_SECONDS) * DAY_SECONDS - JST_OFFSET_SECONDS;
+  const today = Temporal.Instant.fromEpochMilliseconds(now.getTime()).toZonedDateTimeISO(TIME_ZONE).toPlainDate();
   if (date === undefined) {
-    return periodStartingAt(todayStart - DAY_SECONDS);
+    return periodOfDate(today.subtract({ days: 1 }));
   }
 
-  const start = Date.parse(`${date}T00:00:00+09:00`) / 1000;
-  // 日付に戻して比べるのは、2026-02-30 のような実在しない日付が、別の日として解釈されるため
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(start) || periodStartingAt(start).date !== date) {
-    throw new Error(`Invalid date: ${date}`);
-  }
+  const period = periodOfDate(parseDate(date));
   // 今日と未来を断るのは、途中までの分や0件を、その日のダイジェストとして送らないため
-  if (start >= todayStart) {
+  if (period.start >= epochSecondsOf(today)) {
     throw new Error(`Invalid date (not before today): ${date}`);
   }
   // TTL より前を断るのは、消えた分が欠けたダイジェストを、その日のものとして送らないため
-  if (start < nowSeconds - RETENTION_SECONDS) {
+  if (period.start < now.getTime() / 1000 - RETENTION_SECONDS) {
     throw new Error(`Invalid date (older than the TTL): ${date}`);
   }
-  return periodStartingAt(start);
+  return period;
+};
+
+// 形式を正規表現でも確かめるのは、Temporal が 20261120 や時刻付きの文字列も受け付けるため
+const parseDate = (date: string): Temporal.PlainDate => {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    try {
+      return Temporal.PlainDate.from(date);
+    } catch {
+      // 2026-02-30 のような実在しない日付は RangeError になる
+    }
+  }
+  throw new Error(`Invalid date: ${date}`);
 };
 
 // 件数が少ないため、インデックスを作らずに Scan で絞り込む
