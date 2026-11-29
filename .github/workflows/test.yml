@@ -50,7 +50,7 @@ jobs:
             hatebu/notifier/node_modules
             hatebu/subscriber/node_modules
           # restore-keys は付けない。npm ci は node_modules を消してから入れ直すため、部分一致で復元しても転送が無駄になる
-          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'digest/package-lock.json', 'github/notifier/package-lock.json', 'github/subscriber/package-lock.json', 'hatebu/notifier/package-lock.json', 'hatebu/subscriber/package-lock.json') }}
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', '**/package-lock.json') }}
       - &make-setup
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: make setup
