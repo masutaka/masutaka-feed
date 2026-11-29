@@ -27,42 +27,45 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &checkout
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Node.js
+      - &setup-node
+        name: Setup Node.js
         uses: actions/setup-node@v7.1.0
         with:
           node-version-file: ".tool-versions"
-          cache: npm
-          cache-dependency-path: |
-            digest/package-lock.json
-            github/notifier/package-lock.json
-            github/subscriber/package-lock.json
-            hatebu/notifier/package-lock.json
-            hatebu/subscriber/package-lock.json
-      - run: make setup lint
+      # npm のキャッシュ（~/.npm）ではなく node_modules 自体をキャッシュする。
+      # ヒットすれば npm ci を丸ごと飛ばせるため、ランナーが遅いときも npm ci で時間を使わない
+      - &restore-node-modules
+        name: Restore node_modules
+        id: node-modules-cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            digest/node_modules
+            github/notifier/node_modules
+            github/subscriber/node_modules
+            hatebu/notifier/node_modules
+            hatebu/subscriber/node_modules
+          # restore-keys は付けない。npm ci は node_modules を消してから入れ直すため、部分一致で復元しても転送が無駄になる
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'digest/package-lock.json', 'github/notifier/package-lock.json', 'github/subscriber/package-lock.json', 'hatebu/notifier/package-lock.json', 'hatebu/subscriber/package-lock.json') }}
+      - &make-setup
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        run: make setup
+      - run: make lint
   test:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Node.js
-        uses: actions/setup-node@v7.1.0
-        with:
-          node-version-file: ".tool-versions"
-          cache: npm
-          cache-dependency-path: |
-            digest/package-lock.json
-            github/notifier/package-lock.json
-            github/subscriber/package-lock.json
-            hatebu/notifier/package-lock.json
-            hatebu/subscriber/package-lock.json
-      - run: make setup test
+      - *checkout
+      - *setup-node
+      - *restore-node-modules
+      - *make-setup
+      - run: make test
   pushover:
     name: pushover if failure
     if: github.ref_name == github.event.repository.default_branch && failure()
