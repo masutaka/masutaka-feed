@@ -53,7 +53,7 @@ Mappings:
 Globals:
   Function:
     Handler: index.handler
-    Runtime: nodejs24.x
+    Runtime: nodejs26.x
     MemorySize: 256 # MB (default: 128)
     Timeout: 60 # seconds (default: 3)
     Architectures:
