@@ -1,7 +1,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
-import { createHash } from 'node:crypto';
+import { hash } from 'node:crypto';
 import Parser from 'rss-parser'; // eslint-disable-line @typescript-eslint/naming-convention
 
 interface HatebuFeedItem {
@@ -54,7 +54,7 @@ export const handler = async (): Promise<void> => {
     console.info(`Processing ${feed.items.length} feed items`);
 
     // フィードは新しい順に並んでいるため、古い順に投稿されるよう逆順に処理する
-    for (const item of [...feed.items].reverse()) {
+    for (const item of feed.items.toReversed()) {
       const entryId = item['rdf:about']?.trim();
       if (!entryId) {
         console.warn('Skipping item without ID or with empty ID:', item);
@@ -112,7 +112,7 @@ const processNewEntry = async (
       MessageBody: JSON.stringify(message),
       MessageGroupId: MESSAGE_GROUP_ID,
       // MessageDeduplicationId は 128 文字までで、使える文字も限られるため、entry ID のハッシュ値を使う
-      MessageDeduplicationId: createHash('sha256').update(entryId).digest('hex'),
+      MessageDeduplicationId: hash('sha256', entryId),
     }));
 
     await markAsProcessed(entryId, item, tableName);

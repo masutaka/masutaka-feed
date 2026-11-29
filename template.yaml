@@ -165,7 +165,7 @@ Resources:
       BuildMethod: esbuild
       BuildProperties:
         Minify: false
-        Target: es2020
+        Target: es2025
         Sourcemap: false
         EntryPoints:
           - index.ts
@@ -188,7 +188,7 @@ Resources:
       BuildMethod: esbuild
       BuildProperties:
         Minify: false
-        Target: es2020
+        Target: es2025
         Sourcemap: false
         EntryPoints:
           - index.ts
@@ -275,7 +275,7 @@ Resources:
       BuildMethod: esbuild
       BuildProperties:
         Minify: false
-        Target: es2020
+        Target: es2025
         Sourcemap: false
         EntryPoints:
           - index.ts
@@ -315,7 +315,7 @@ Resources:
       BuildMethod: esbuild
       BuildProperties:
         Minify: false
-        Target: es2020
+        Target: es2025
         Sourcemap: false
         EntryPoints:
           - index.ts
@@ -352,7 +352,7 @@ Resources:
       BuildMethod: esbuild
       BuildProperties:
         Minify: false
-        Target: es2020
+        Target: es2025
         Sourcemap: false
         EntryPoints:
           - index.ts

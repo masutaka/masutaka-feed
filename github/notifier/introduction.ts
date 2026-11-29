@@ -154,20 +154,18 @@ const removeHtmlComments = (text: string): string => {
 
 // 上限のバイト数に達したら読み取りをやめる。途中で切れたマルチバイト文字は置換文字になる
 const readLimitedText = async (body: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> => {
-  const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
 
-  while (total < maxBytes) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
+  // break で抜けると for await がストリームを cancel するため、残りは受信しない
+  for await (const value of body) {
     const chunk = value.subarray(0, maxBytes - total);
     chunks.push(chunk);
     total += chunk.length;
+    if (total >= maxBytes) {
+      break;
+    }
   }
-  await reader.cancel();
 
   return new TextDecoder().decode(Buffer.concat(chunks));
 };
