@@ -212,6 +212,34 @@ ${LIST}
     assert.ok(!material.includes('あ'));
   });
 
+  describe('本文の合計を15万字までにする', () => {
+    const bookmarksWithSource = (count: number, source: string): Post[] =>
+      Array.from({ length: count }, (_, i) => ({ ...BOOKMARK, url: `https://example.com/${i}`, source }));
+
+    it('本文のあるエントリーで均等に割った字数で切る', async () => {
+      const result = await run({ hatebu: [bookmarksWithSource(50, `${'あ'.repeat(3000)}い`)] });
+      const [material] = result.materials;
+      assert.equal(material.split('あ'.repeat(3000)).length - 1, 50);
+      assert.ok(!material.includes('い'));
+    });
+
+    it('均等に割った字数が4000字より多ければ、4000字で切る', async () => {
+      const result = await run({ hatebu: [bookmarksWithSource(37, `${'あ'.repeat(4000)}い`)] });
+      const [material] = result.materials;
+      assert.equal(material.split('あ'.repeat(4000)).length - 1, 37);
+      assert.ok(!material.includes('い'));
+    });
+
+    it('本文のないエントリーは、割る数に入れない', async () => {
+      const result = await run({
+        github: [Array.from({ length: 20 }, () => CREATE)],
+        hatebu: [bookmarksWithSource(37, 'あ'.repeat(4000))],
+      });
+      const [material] = result.materials;
+      assert.equal(material.split('あ'.repeat(4000)).length - 1, 37);
+    });
+  });
+
   it('片方だけでも送る', async () => {
     const result = await run({ hatebu: [[BOOKMARK]] });
     assert.equal(result.messages[0].message, `2026-11-28 のダイジェスト（GitHub 0件、はてなブックマーク 1件）

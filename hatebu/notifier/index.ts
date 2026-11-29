@@ -2,7 +2,8 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { createRestAPIClient } from 'masto';
 import { Context, SQSEvent } from 'aws-lambda';
-import { generateSummary, SummaryResult } from './summary';
+import { fetchArticleText } from './article';
+import { ARTICLE_TIMEOUT_MS, generateSummary, SummaryResult } from './summary';
 
 // hatebu/subscriber/index.ts の QueueMessage と合わせること
 interface QueueMessage {
@@ -18,7 +19,8 @@ const MASTODON_ACCESS_TOKEN = process.env.MASTODON_ACCESS_TOKEN!;
 const STATE_TABLE_NAME = process.env.STATE_TABLE_NAME!;
 
 // Lambda の Timeout まで待たないのは、投稿は済んだのに応答が遅れてタイムアウトすると、SQS の再試行で二重に投稿されるため。
-// 記事（10秒）・Bedrock（15秒）・DynamoDB（3秒）と合わせて58秒にし、Timeout（60秒）に収める
+// 記事（10秒）・Bedrock（15秒）・DynamoDB（3秒）と合わせて58秒にし、Timeout（60秒）に収める。
+// 記事は、コメントがなければ投稿の前に、あれば投稿の後に取得し、どちらでも1回だけになる
 const MASTODON_TIMEOUT_MS = 30_000;
 const DYNAMODB_TIMEOUT_MS = 3_000;
 
@@ -39,7 +41,7 @@ const mastodonClient = createRestAPIClient({
 
 const dynamoClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
-// ダイジェストに載せる投稿の内容。source は要約の材料にした記事の本文。digest/index.ts の HatebuPost と合わせること
+// ダイジェストに載せる投稿の内容。source は記事の本文。digest/index.ts の HatebuPost と合わせること
 interface Post {
   author: string;
   comment: string;
@@ -82,7 +84,22 @@ const processEntry = async (
     throw error;
   }
 
-  await recordPost(entryId, { author, comment, title, url, ...(article !== undefined && { source: article }) });
+  const source = article ?? (comment.trim() !== '' ? await fetchSource(url) : undefined);
+  await recordPost(entryId, { author, comment, title, url, ...(source !== undefined && { source }) });
+};
+
+// 投稿の前に取得しないのは、要約に使わない取得で投稿を遅らせないため。
+// BEDROCK_ENABLED が false で取得しないのは、ダイジェストも総括を作らず、本文を使わないため
+const fetchSource = async (url: string): Promise<string | undefined> => {
+  if (process.env.BEDROCK_ENABLED === 'false') {
+    return undefined;
+  }
+  try {
+    return await fetchArticleText(url, AbortSignal.timeout(ARTICLE_TIMEOUT_MS));
+  } catch (error) {
+    console.warn('Recording without article:', error);
+    return undefined;
+  }
 };
 
 const postToMastodon = async (status: string): Promise<any> => {
