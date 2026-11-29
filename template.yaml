@@ -756,16 +756,6 @@ Resources:
                     ["AWS/Bedrock", "OutputTokenCount", "ModelId", "global.${ModelId}", { "stat": "Sum", "label": "Output" }]
                   ]
                 }
-              },
-              {
-                "type": "metric", "x": 12, "y": 36, "width": 12, "height": 6,
-                "properties": {
-                  "title": "Lambda / Errors / Digest",
-                  "view": "timeSeries",
-                  "stacked": false,
-                  "region": "${AWS::Region}",
-                  "annotations": { "alarms": ["${DigestErrorAlarm.Arn}"] }
-                }
               }
             ]
           }
