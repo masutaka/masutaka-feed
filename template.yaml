@@ -604,7 +604,7 @@ Resources:
               {
                 "type": "metric", "x": 0, "y": 30, "width": 12, "height": 6,
                 "properties": {
-                  "title": "DynamoDB / PutItem cumulative count",
+                  "title": "DynamoDB / UpdateItem cumulative count",
                   "view": "timeSeries",
                   "stacked": false,
                   "region": "${AWS::Region}",
@@ -612,9 +612,9 @@ Resources:
                   "legend": { "position": "bottom" },
                   "metrics": [
                     [{ "expression": "RUNNING_SUM(m1)", "label": "github", "id": "e1" }],
-                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${GitHubStateTable}", "Operation", "PutItem", { "stat": "SampleCount", "id": "m1", "visible": false }],
+                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${GitHubStateTable}", "Operation", "UpdateItem", { "stat": "SampleCount", "id": "m1", "visible": false }],
                     [{ "expression": "RUNNING_SUM(m2)", "label": "hatebu", "id": "e2" }],
-                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${HatebuStateTable}", "Operation", "PutItem", { "stat": "SampleCount", "id": "m2", "visible": false }]
+                    ["AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${HatebuStateTable}", "Operation", "UpdateItem", { "stat": "SampleCount", "id": "m2", "visible": false }]
                   ],
                   "yAxis": { "left": { "label": "Count", "showUnits": false } }
                 }
