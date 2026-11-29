@@ -5,6 +5,7 @@ STACK_NAME := app
 
 .PHONY: setup
 setup:
+	@$(MAKE) -w -C digest setup
 	@$(MAKE) -w -C github/notifier setup
 	@$(MAKE) -w -C github/subscriber setup
 	@$(MAKE) -w -C hatebu/notifier setup
@@ -12,6 +13,7 @@ setup:
 
 .PHONY: fmt-eslint
 fmt-eslint:
+	@$(MAKE) -w -C digest fmt-eslint
 	@$(MAKE) -w -C github/notifier fmt-eslint
 	@$(MAKE) -w -C github/subscriber fmt-eslint
 	@$(MAKE) -w -C hatebu/notifier fmt-eslint
@@ -19,6 +21,7 @@ fmt-eslint:
 
 .PHONY: lint
 lint:
+	@$(MAKE) -w -C digest lint
 	@$(MAKE) -w -C github/notifier lint
 	@$(MAKE) -w -C github/subscriber lint
 	@$(MAKE) -w -C hatebu/notifier lint
@@ -26,6 +29,7 @@ lint:
 
 .PHONY: lint-eslint
 lint-eslint:
+	@$(MAKE) -w -C digest lint-eslint
 	@$(MAKE) -w -C github/notifier lint-eslint
 	@$(MAKE) -w -C github/subscriber lint-eslint
 	@$(MAKE) -w -C hatebu/notifier lint-eslint
@@ -33,6 +37,7 @@ lint-eslint:
 
 .PHONY: lint-tsc
 lint-tsc:
+	@$(MAKE) -w -C digest lint-tsc
 	@$(MAKE) -w -C github/notifier lint-tsc
 	@$(MAKE) -w -C github/subscriber lint-tsc
 	@$(MAKE) -w -C hatebu/notifier lint-tsc
@@ -40,6 +45,7 @@ lint-tsc:
 
 .PHONY: test
 test:
+	@$(MAKE) -w -C digest test
 	@$(MAKE) -w -C github/notifier test
 	@$(MAKE) -w -C hatebu/notifier test
 

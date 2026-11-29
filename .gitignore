@@ -1,4 +1,6 @@
 /.aws-sam
+/digest/build/
+/digest/node_modules/
 /github/notifier/build/
 /hatebu/notifier/build/
 /github/notifier/node_modules/

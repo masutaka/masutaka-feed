@@ -8,7 +8,7 @@
 [Deploy]: https://github.com/masutaka/masutaka-feed/actions/workflows/deploy.yml?query=branch%3Amain
 [DeepWiki]: https://deepwiki.com/masutaka/masutaka-feed
 
-個人の GitHub のアクティビティと、はてなブックマークのお気に入りを Mastodon に投稿するサーバーレスアプリケーション。
+個人の GitHub のアクティビティと、はてなブックマークのお気に入りを Mastodon に投稿するサーバーレスアプリケーション。前日に投稿したものは、AI の総括とともにメールでも届ける。
 
 ## github/
 
@@ -78,6 +78,27 @@ graph TD
 
 > [!NOTE]
 > コメントのないブックマークの投稿には、記事から生成した日本語の要約を添える。記事の取得や要約の生成に失敗したら、要約なしで投稿する。
+
+## digest/
+
+```mermaid
+graph TD
+    subgraph "AWS"
+        direction LR
+        G[EventBridge Scheduler<br/>毎日 7:00 JST] -->|1: 起動| D[Digest Lambda]
+        N[GitHub と はてブの<br/>Notifier Lambda] -.->|投稿したら<br/>本文とともに記録| I[(DynamoDB)]
+        D -.->|2: 前日の投稿を読む| I
+        D -.->|3: 総括を生成| B[Amazon Bedrock<br/>Claude Haiku]
+        D -->|4: 送信| S[[SNS トピック]]
+    end
+
+    M[メール]
+
+    S -->|5: 配信| M
+```
+
+> [!NOTE]
+> 前日に Mastodon へ投稿したものを、総括と一覧にして1通のメールで送る。総括の材料には、Notifier が紹介文・要約のために取得した README や記事の本文を使う。総括の生成に失敗したら、一覧だけで送る。
 
 ## デプロイ
 

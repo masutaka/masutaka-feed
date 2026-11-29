@@ -1,0 +1,25 @@
+{
+  "name": "masutaka-feed-digest",
+  "version": "1.0.0",
+  "description": "Daily digest Lambda function",
+  "main": "index.js",
+  "scripts": {},
+  "author": "Takashi Masuda",
+  "license": "MIT",
+  "dependencies": {
+    "@aws-sdk/client-bedrock-runtime": "3.1164.0",
+    "@aws-sdk/client-dynamodb": "3.1164.0",
+    "@aws-sdk/client-sns": "3.1164.0",
+    "@aws-sdk/lib-dynamodb": "3.1164.0",
+    "esbuild": "0.28.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@stylistic/eslint-plugin": "5.10.0",
+    "@types/node": "22.16.0",
+    "@typescript-eslint/eslint-plugin": "8.72.1",
+    "@typescript-eslint/parser": "8.72.1",
+    "eslint": "10.14.0",
+    "typescript": "6.0.3"
+  }
+}

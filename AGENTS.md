@@ -27,8 +27,9 @@ AWS SAMを使用したサーバーレスアプリケーション。構成図は 
 
 - `github-feed-subscriber-schedule`: 5分ごとにGitHubFeedSubscriberFunctionを起動
 - `hatebu-feed-subscriber-schedule`: 15分ごとにHatebuFeedSubscriberFunctionを起動
+- `digest-schedule`: 毎日 7:00 JST に DigestFunction を起動
 
-各スケジューラーには専用のIAMロール（GitHubSchedulerRole、HatebuSchedulerRole）が設定され、対象のLambda関数のみを呼び出す権限を持つ。
+各スケジューラーには専用のIAMロール（GitHubFeedSchedulerRole、HatebuFeedSchedulerRole、DigestSchedulerRole）が設定され、対象のLambda関数のみを呼び出す権限を持つ。
 
 ### Lambda関数
 
@@ -44,6 +45,11 @@ AWS SAMを使用したサーバーレスアプリケーション。構成図は 
 - `HatebuNotifierFunction`: SQSから起動され、Mastodonへ投稿（タイムアウト: 60秒）
   - コメントのないブックマークでは、記事の本文から Amazon Bedrock の Claude Haiku で要約を作り、Mastodon への投稿に添える（`hatebu/notifier/summary.ts`）
 
+どちらの Notifier も、投稿したら DynamoDB の項目に `post` 属性（投稿の時刻・タイトル・URL と、取得した README や記事の本文）を書き足す。
+
+#### Digest関数
+- `DigestFunction`: 前日に投稿したものを DynamoDB から読み、Amazon Bedrock の Claude Haiku で作った総括と一覧を、digest SNS トピックのメール購読へ送る（タイムアウト: 150秒）
+
 ### SQSキュー
 
 SubscriberとNotifierの間をGitHub用・はてブ用それぞれのFIFOキューでつなぎ、エントリーを古い順に投稿する。
@@ -55,14 +61,17 @@ MessageGroupIdをキューごとに固定して全体の順序を保つため、
 - `github-state`: GitHub処理済みエントリーを管理（TTL: 30日）
 - `hatebu-state`: はてブ処理済みエントリーを管理（TTL: 30日）
 
+Subscriber と Notifier は、それぞれ `UpdateItem` で同じ項目に属性を書く。Subscriber は SQS に送ってから書くため、`PutItem` にすると先に動いた Notifier の `post` 属性を消してしまう。
+
 ### CloudWatchアラーム
 
-Subscriber関数のエラーと、DLQへのメッセージの到着を監視する：
+Subscriber関数・Digest関数のエラーと、DLQへのメッセージの到着を監視する：
 
 - 通知先: lambda-alarms SNSトピック
 - Subscriber関数の閾値:
   - GitHubFeedSubscriber: 6回連続でエラー発生（5分間隔で評価 = 約30分）
   - HatebuFeedSubscriber: 3回連続でエラー発生（15分間隔で評価 = 約45分）
+- Digest関数の閾値: 1時間に3回エラー発生。EventBridge Scheduler からの非同期の呼び出しを、Lambda が2回まで再試行するため
 
 外部フィードの一時的な5xxなど、次回実行で自然復旧する単発の失敗を通知しない設計。
 
@@ -91,9 +100,25 @@ DLQのアラームは、DLQにメッセージが残っている間はALARMのま
 - 記事・Bedrock・Mastodon の呼び出しにタイムアウトを設け、Lambda の Timeout（60秒）に収める。理由は紹介文と同じ
 - 要約を作れない状態が続いても、自動では通知しない。理由は紹介文と同じ
 
+### 日次ダイジェスト
+
+`DigestFunction` は、次の前提でダイジェストを作る。
+
+- 対象は、前日の 0:00〜24:00（JST）に Notifier が投稿したもの。Notifier の絞り込みをダイジェストで繰り返さずに済み、DLQ に移って投稿されなかったものも入らない
+- 総括の材料は、Notifier が紹介文・要約のために取得した README や記事の本文。ダイジェストでは URL の中身を取りに行かない。取得や SSRF 対策が Notifier と重複するため
+  - 本文のないエントリー（コメントのあるはてブ、star・fork・public 以外のイベント、取得に失敗したものなど）は、タイトルとコメントだけで総括に含める
+- 本文は第三者が書けるため、プロンプトインジェクションを前提にする。自分のシステムから届くメールは信じやすいため、総括に URL らしき文字列があれば捨てる。送り先は自分のメールだけなので、メンションやハッシュタグなど Mastodon の投稿のような検証はしない。URL を完全に防げるわけではない
+- 総括は1日分をまとめて1回の呼び出しで作る。作れなければ、一覧だけで送る
+  - 1回の大きな入力のため、Global cross-Region inference の TPM（tokens per minute）のクォータが総括の成否を決める。両 Notifier の利用分も同じクォータを使う
+- 1件もない日も「0件」として送る。メールが届くことで、ダイジェストが動いていると分かる
+- Notifier が `post` 属性を書けなくても、投稿は止めない。SQS の再試行で二重に投稿されるため。そのエントリーはダイジェストに載らない
+  - 記録が止まっても、自動では検知しない。ダイジェストでは、静かな日の0件と区別できない
+- 送れなかった日は、Lambda を手動で実行し、イベント `{"date": "YYYY-MM-DD"}` で対象日を指定して送り直す。今日以降と、TTL（30日）より前の日付はエラーにする。途中までの分や、消えて欠けた分を、その日のダイジェストとして送らないため
+- digest トピックは、メールを振り分けやすくするため lambda-alarms と分けている。メール購読はデプロイ後に AWS コンソールで設定し、確認メールを承認する
+
 ### Bedrock の停止
 
-GitHub Actions variable の `BEDROCK_ENABLED` は通常 `true` にしておく。Bedrock を止めたいとき（料金が予想外に上がったときなど）は `false` にして、Deploy ワークフローを手動で実行する。両方の Notifier が Bedrock を呼ばず、README や記事も取得せずに、紹介文・要約なしで投稿する。
+GitHub Actions variable の `BEDROCK_ENABLED` は通常 `true` にしておく。Bedrock を止めたいとき（料金が予想外に上がったときなど）は `false` にして、Deploy ワークフローを手動で実行する。両方の Notifier が Bedrock を呼ばず、README や記事も取得せずに、紹介文・要約なしで投稿する。ダイジェストも総括なしの一覧だけで送る。
 
 - 変数を変えただけでは反映されない。デプロイで Lambda の環境変数に渡すため
 - 未設定や、`true` と `false` 以外の値は、デプロイでエラーになる
@@ -118,7 +143,7 @@ make lint
 # ESLintによる自動修正
 make fmt-eslint
 
-# github/notifier と hatebu/notifier のテスト（node:test）
+# digest、github/notifier、hatebu/notifier のテスト（node:test）
 make test
 
 # これからデプロイされるリソースを表示する
@@ -169,6 +194,9 @@ make validate SAM="uvx --from aws-sam-cli sam"
 
 # hatebu/subscriberでの作業
 (cd hatebu/subscriber && make setup)
+
+# digestでの作業
+(cd digest && make setup)
 ```
 
 ## 開発のポイント
@@ -178,11 +206,12 @@ make validate SAM="uvx --from aws-sam-cli sam"
   - スタック名、リージョン、S3バケットなどの設定
   - パラメータオーバーライドの管理
 - `template.yaml`: アプリケーション全体の定義
-  - Lambda関数（Feed Subscriber、Notifier）の設定
+  - Lambda関数（Feed Subscriber、Notifier、Digest）の設定
   - SQS FIFOキュー（GitHubQueue、HatebuQueue）とDLQの定義
   - DynamoDBテーブル（GitHubStateTable、HatebuStateTable）の定義
   - Bedrock のモデル（`Mappings`）と予算アラーム（MonthlyCostBudget）の定義
-  - EventBridge Schedulerの設定（5分/15分間隔）
+  - EventBridge Schedulerの設定（5分/15分間隔、毎日 7:00 JST）
+  - SNSトピック（lambda-alarms、digest）の定義
   - IAMロールとポリシーの自動生成
 - ビルドプロセス: esbuildを使用したTypeScriptのトランスパイル
   - `make build`でSAMビルドを実行
@@ -224,9 +253,10 @@ make validate SAM="uvx --from aws-sam-cli sam"
 ### プロダクション依存関係
 - `masto`: Mastodon API クライアント（github/notifier、hatebu/notifierで使用）
 - `rss-parser`: RSSフィードのパース（github/subscriber、hatebu/subscriberで使用）
-- `@aws-sdk/client-dynamodb`, `@aws-sdk/lib-dynamodb`: DynamoDBアクセス（github/subscriber、hatebu/subscriberで使用）
+- `@aws-sdk/client-dynamodb`, `@aws-sdk/lib-dynamodb`: DynamoDBアクセス（すべての関数で使用）
 - `@aws-sdk/client-sqs`: SQSへのメッセージ送信（github/subscriber、hatebu/subscriberで使用）
-- `@aws-sdk/client-bedrock-runtime`: Amazon Bedrock の呼び出し（github/notifier、hatebu/notifierで使用）
+- `@aws-sdk/client-bedrock-runtime`: Amazon Bedrock の呼び出し（github/notifier、hatebu/notifier、digestで使用）
+- `@aws-sdk/client-sns`: ダイジェストの送信（digestで使用）
 
 ### 開発依存関係
 - TypeScript: 型システム
