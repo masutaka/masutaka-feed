@@ -2,7 +2,9 @@
 /digest/build/
 /digest/node_modules/
 /github/notifier/build/
+/github/subscriber/build/
 /hatebu/notifier/build/
+/hatebu/subscriber/build/
 /github/notifier/node_modules/
 /github/subscriber/node_modules/
 /hatebu/notifier/node_modules/
