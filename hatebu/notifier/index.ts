@@ -22,9 +22,6 @@ const STATE_TABLE_NAME = process.env.STATE_TABLE_NAME!;
 const MASTODON_TIMEOUT_MS = 37_000;
 const DYNAMODB_TIMEOUT_MS = 3_000;
 
-// hatebu/subscriber/index.ts の ttl と合わせること
-const POST_TTL_SECONDS = 30 * 24 * 60 * 60;
-
 // URL を実際の長さで数えないのは、Mastodon が長さによらず23文字と数えるため（インスタンスの configuration.statuses.characters_reserved_per_url）
 // https://docs.joinmastodon.org/entities/Instance/#characters_reserved_per_url
 // https://github.com/mastodon/mastodon/blob/v4.7.5/app/validators/status_length_validator.rb#L4-L5
@@ -123,12 +120,9 @@ const recordPost = async (entryId: string, post: Post): Promise<void> => {
     await dynamoClient.send(new UpdateCommand({
       TableName: STATE_TABLE_NAME,
       Key: { entry_id: entryId },
-      // ttl を if_not_exists で書くのは、Subscriber より先に書いたときも、項目が消えずに残り続けないようにするため
-      UpdateExpression: 'SET post = :post, #ttl = if_not_exists(#ttl, :ttl)',
-      ExpressionAttributeNames: { '#ttl': 'ttl' },
+      UpdateExpression: 'SET post = :post',
       ExpressionAttributeValues: {
         ':post': { posted_at: now, ...post },
-        ':ttl': now + POST_TTL_SECONDS,
       },
     }), { abortSignal: AbortSignal.timeout(DYNAMODB_TIMEOUT_MS) });
   } catch (error) {

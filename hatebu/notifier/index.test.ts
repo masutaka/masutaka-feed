@@ -49,6 +49,8 @@ interface Result {
   reads: GetCommand['input'][];
   // DynamoDB に書き足した投稿の記録
   posts: { entryId: string; post: Record<string, unknown>; }[];
+  // DynamoDB への書き込み
+  updates: UpdateCommand['input'][];
   warnings: string[];
 }
 
@@ -75,7 +77,7 @@ const extractMaterial = (command: InvokeModelCommand): string => {
 };
 
 const run = async (entry: Entry, options: Options = {}): Promise<Result> => {
-  const result: Result = { statuses: [], materials: [], reads: [], posts: [], warnings: [] };
+  const result: Result = { statuses: [], materials: [], reads: [], posts: [], updates: [], warnings: [] };
   const source = 'source' in options ? options.source : '本文';
   const dynamodbRead = options.dynamodbRead ?? (async () => {});
   const bedrock = options.bedrock ?? (async () => claudeResponse('要約'));
@@ -110,6 +112,7 @@ const run = async (entry: Entry, options: Options = {}): Promise<Result> => {
       return { Item: source !== undefined ? { source } : {} };
     }
     await dynamodb();
+    result.updates.push(command.input);
     result.posts.push({
       entryId: command.input.Key!.entry_id as string,
       post: command.input.ExpressionAttributeValues![':post'] as Record<string, unknown>,
@@ -299,6 +302,11 @@ describe('投稿の記録', () => {
     const entry = entryOf({ entryComment: 'コメント' });
     const result = await run(entry);
     assert.deepEqual(postsOf(result), [{ entryId: entry.entryId, post: postOf(entry) }]);
+  });
+
+  it('post 属性だけを書き、ttl は Subscriber に任せる', async () => {
+    const result = await run(entryOf());
+    assert.deepEqual(result.updates.map((input) => input.UpdateExpression), ['SET post = :post']);
   });
 
   it('記録に失敗しても、投稿は成功として扱う', async () => {
