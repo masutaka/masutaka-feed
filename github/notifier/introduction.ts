@@ -1,38 +1,25 @@
 /**
- * star, fork, public のイベントのリポジトリの README から、Amazon Bedrock の Claude で日本語の紹介文を作る
+ * star, fork, public のイベントで Subscriber が取得した README から、Amazon Bedrock の Claude で日本語の紹介文を作る
  * @see https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-anthropic-claude-messages-request-response.html
  */
 
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
 import { randomUUID } from 'node:crypto';
 
-export interface Repository {
-  owner: string;
-  name: string;
-}
-
-// readme は、取得できていれば紹介文を作れなくても返す。ダイジェストの材料にするため
 export type IntroductionResult =
-  | { ok: true; introduction: string; readme: string; }
-  | {
-    ok: false;
-    reason: 'bedrock-disabled' | 'no-readme' | 'readme-fetch-failed' | 'bedrock-failed' | 'invalid-output';
-    detail: unknown;
-    readme?: string;
-  };
+  | { ok: true; introduction: string; }
+  | { ok: false; reason: 'bedrock-disabled' | 'bedrock-failed' | 'invalid-output'; detail: unknown; };
 
 // IAM ポリシーと同じモデルにするため、template.yaml の Mappings から渡す
 const BEDROCK_MODEL_ID = process.env.BEDROCK_MODEL_ID!;
 
 // 費用の参考値（Claude API の単価を仮定。Bedrock の単価は確かめていない）
-// - 1試行は「入力トークン × $1/MTok + 出力トークン × $5/MTok」（Claude Haiku 4.5）。README の 16 KiB を概算で約1万トークンとすると $0.011
+// - 1試行は「入力トークン × $1/MTok + 出力トークン × $5/MTok」（Claude Haiku 4.5）。README の上限の 16 KiB を概算で約1万トークンとすると $0.011
 // - DLQ からの再投入などを除き、SQS の受信5回 × SDK の BEDROCK_MAX_ATTEMPTS 回で、1件あたり最大10試行（約 $0.11）と見積もる
-const README_MAX_BYTES = 16 * 1024;
 const BEDROCK_MAX_TOKENS = 200;
 const BEDROCK_MAX_ATTEMPTS = 2;
 
-// Lambda 全体がタイムアウトすると紹介なしで投稿するフォールバックが働かないため、本文の受信や再試行まで含めた全体にかける
-const README_TIMEOUT_MS = 5_000;
+// Lambda 全体がタイムアウトすると紹介なしで投稿するフォールバックが働かないため、再試行まで含めた全体にかける
 const BEDROCK_TIMEOUT_MS = 15_000;
 
 const INTRODUCTION_MAX_LENGTH = 120;
@@ -47,9 +34,6 @@ const buildSystemPrompt = (tag: string): string => `GitHub リポジトリの紹
 - です・ます調ではなく、だ・である調か体言止めで書き、文末に「。」を付けない
 - 紹介文だけを出力し、前置き・引用符・改行を付けない
 - URL、メンション（@）、ハッシュタグ（#）を含めない`;
-
-// owner は英数字とハイフン、リポジトリ名は英数字と「.」「_」「-」だけを許す
-const REPOSITORY_URL_REGEXP = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/;
 
 // 生成文に含まれていたら紹介なしにする文字列。いずれも Mastodon v4.7.5 の判定に合わせている。hatebu/notifier/summary.ts と合わせること
 // - リンクになる URL（config/initializers/twitter_regex.rb）
@@ -69,105 +53,26 @@ const FORBIDDEN_OUTPUT_REGEXP = new RegExp([
 
 const bedrockClient = new BedrockRuntimeClient({ maxAttempts: BEDROCK_MAX_ATTEMPTS });
 
-// タイトルで判断しないのは、表示用の文言が変わりうるため
-export const isIntroductionTarget = (entryId: string): boolean =>
-  /^tag:github\.com,2008:(?:star|ForkEvent|visibility_repo)\//.test(entryId);
-
-export const parseRepositoryUrl = (url: string): Repository | undefined => {
-  const found = url.match(REPOSITORY_URL_REGEXP);
-  if (!found || found[2] === '.' || found[2] === '..') {
-    return undefined;
-  }
-  return { owner: found[1], name: found[2] };
-};
-
-export const generateIntroduction = async (repository: Repository): Promise<IntroductionResult> => {
+export const generateIntroduction = async (readme: string): Promise<IntroductionResult> => {
   // ほかの環境変数と違って呼び出しのたびに読むのは、テストで切り替えるため
   if (process.env.BEDROCK_ENABLED === 'false') {
-    return { ok: false, reason: 'bedrock-disabled', detail: `${repository.owner}/${repository.name}` };
-  }
-
-  let readme: string | undefined;
-  try {
-    readme = await fetchReadme(repository);
-  } catch (error) {
-    return { ok: false, reason: 'readme-fetch-failed', detail: error };
-  }
-  if (readme === undefined) {
-    return { ok: false, reason: 'no-readme', detail: `${repository.owner}/${repository.name}` };
+    return { ok: false, reason: 'bedrock-disabled', detail: undefined };
   }
 
   let response: ClaudeResponse;
   try {
-    response = await summarize(repository, readme);
+    response = await summarize(readme);
   } catch (error) {
-    return { ok: false, reason: 'bedrock-failed', detail: error, readme };
+    return { ok: false, reason: 'bedrock-failed', detail: error };
   }
 
   // max_tokens で途切れた文や、refusal で断られた文は使わない。
   // 「。」はプロンプトで指示しても付くことがあるため、ここでも取り除く
   const introduction = extractText(response).trim().replace(/。$/u, '');
   if (response.stop_reason !== 'end_turn' || !isValidIntroduction(introduction)) {
-    return { ok: false, reason: 'invalid-output', detail: response, readme };
+    return { ok: false, reason: 'invalid-output', detail: response };
   }
-  return { ok: true, introduction, readme };
-};
-
-// README.md がないか、HTML コメントを除くと中身がなければ undefined を返す
-const fetchReadme = async (repository: Repository): Promise<string | undefined> => {
-  const url = `https://raw.githubusercontent.com/${repository.owner}/${repository.name}/HEAD/README.md`;
-  const response = await fetch(url, { signal: AbortSignal.timeout(README_TIMEOUT_MS) });
-
-  if (response.status === 404) {
-    return undefined;
-  }
-  if (!response.ok || !response.body) {
-    throw new Error(`README fetch error: HTTP ${response.status}`);
-  }
-
-  // 上限で切ってから取り除くことで、切れ目で途切れたコメントも閉じなしとして捨てる
-  const readme = removeHtmlComments(await readLimitedText(response.body, README_MAX_BYTES));
-  return readme.trim() === '' ? undefined : readme;
-};
-
-// GitHub の表示では見えない指示を手軽に仕込めないよう、HTML コメントを取り除く。
-// 正規表現は閉じのないコメントが多いと2乗の時間がかかるため、indexOf で線形に走査する。
-// 閉じのないコメントは CommonMark と同じく文書の終わりまで続くとみなし、そこから後ろを捨てる
-const removeHtmlComments = (text: string): string => {
-  let result = '';
-  let position = 0;
-
-  for (;;) {
-    const start = text.indexOf('<!--', position);
-    if (start === -1) {
-      return result + text.slice(position);
-    }
-    result += text.slice(position, start);
-
-    const end = text.indexOf('-->', start + 4);
-    if (end === -1) {
-      return result;
-    }
-    position = end + 3;
-  }
-};
-
-// 上限のバイト数に達したら読み取りをやめる。途中で切れたマルチバイト文字は置換文字になる
-const readLimitedText = async (body: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> => {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  // break で抜けると for await がストリームを cancel するため、残りは受信しない
-  for await (const value of body) {
-    const chunk = value.subarray(0, maxBytes - total);
-    chunks.push(chunk);
-    total += chunk.length;
-    if (total >= maxBytes) {
-      break;
-    }
-  }
-
-  return new TextDecoder().decode(Buffer.concat(chunks));
+  return { ok: true, introduction };
 };
 
 /* eslint-disable @typescript-eslint/naming-convention -- Bedrock の Anthropic Messages API のフィールド名に合わせる */
@@ -176,7 +81,7 @@ interface ClaudeResponse {
   content: { type: string; text?: string; }[];
 }
 
-const summarize = async (repository: Repository, readme: string): Promise<ClaudeResponse> => {
+const summarize = async (readme: string): Promise<ClaudeResponse> => {
   const tag = `readme-${randomUUID()}`;
 
   const body = {
@@ -187,7 +92,7 @@ const summarize = async (repository: Repository, readme: string): Promise<Claude
     system: buildSystemPrompt(tag),
     messages: [{
       role: 'user',
-      content: `リポジトリ: ${repository.owner}/${repository.name}\n\n<${tag}>\n${readme}\n</${tag}>`,
+      content: `<${tag}>\n${readme}\n</${tag}>`,
     }],
   };
   /* eslint-enable @typescript-eslint/naming-convention */
