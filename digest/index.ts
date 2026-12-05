@@ -42,7 +42,7 @@ const DIGEST_TOPIC_ARN = process.env.DIGEST_TOPIC_ARN!;
 
 const TIME_ZONE = 'Asia/Tokyo';
 
-// Subscriber と Notifier の ttl（30日）と合わせること
+// Subscriber の ttl（30日）と合わせること
 const RETENTION_SECONDS = 30 * 24 * 60 * 60;
 
 // Bedrock（digest/overview.ts の90秒）と合わせて115秒にし、Lambda の Timeout（150秒）に収める。

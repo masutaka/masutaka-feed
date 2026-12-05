@@ -166,7 +166,7 @@ const saveEntry = async (entryId: string, item: HatebuFeedItem, source: string |
       ExpressionAttributeNames: { '#ttl': 'ttl', ...(source !== undefined && { '#source': 'source' }) },
       ExpressionAttributeValues: {
         ':entryData': item,
-        ':ttl': now + (30 * 24 * 60 * 60),  // 30日後に削除。hatebu/notifier/index.ts の POST_TTL_SECONDS と合わせること
+        ':ttl': now + (30 * 24 * 60 * 60),  // 30日後に削除。digest/index.ts の RETENTION_SECONDS と合わせること
         ...(source !== undefined && { ':source': source }),
       },
     }));

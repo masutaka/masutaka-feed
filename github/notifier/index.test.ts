@@ -53,6 +53,8 @@ interface Result {
   reads: GetCommand['input'][];
   // DynamoDB に書き足した投稿の記録
   posts: { entryId: string; post: Record<string, unknown>; }[];
+  // DynamoDB への書き込み
+  updates: UpdateCommand['input'][];
   warnings: string[];
 }
 
@@ -76,7 +78,7 @@ const extractReadme = (command: InvokeModelCommand): string => {
 };
 
 const run = async (entry: Entry, fakes: Partial<Fakes> = {}): Promise<Result> => {
-  const result: Result = { statuses: [], readmes: [], reads: [], posts: [], warnings: [] };
+  const result: Result = { statuses: [], readmes: [], reads: [], posts: [], updates: [], warnings: [] };
   const source = 'source' in fakes ? fakes.source : '# README';
   const dynamodbRead = fakes.dynamodbRead ?? (async () => {});
   const bedrock = fakes.bedrock ?? (async () => claudeResponse('紹介文'));
@@ -111,6 +113,7 @@ const run = async (entry: Entry, fakes: Partial<Fakes> = {}): Promise<Result> =>
       return { Item: source !== undefined ? { source } : {} };
     }
     await dynamodb();
+    result.updates.push(command.input);
     result.posts.push({
       entryId: command.input.Key!.entry_id as string,
       post: command.input.ExpressionAttributeValues![':post'] as Record<string, unknown>,
@@ -328,6 +331,11 @@ describe('投稿の記録', () => {
   it('投稿しないイベントは記録しない', async () => {
     const result = await run({ ...STAR, entryId: 'tag:github.com,2008:pr_merged/1' });
     assert.deepEqual(result.posts, []);
+  });
+
+  it('post 属性だけを書き、ttl は Subscriber に任せる', async () => {
+    const result = await run(STAR);
+    assert.deepEqual(result.updates.map((input) => input.UpdateExpression), ['SET post = :post']);
   });
 
   it('記録に失敗しても、投稿は成功として扱う', async () => {
