@@ -9,7 +9,6 @@ interface GitHubPost {
   posted_at: number;
   title: string;
   url: string;
-  source?: string;
 }
 
 // hatebu/notifier/index.ts の Post と合わせること
@@ -19,8 +18,10 @@ interface HatebuPost {
   comment: string;
   title: string;
   url: string;
-  source?: string;
 }
+
+// source は、Subscriber が取得した README や記事の本文。取得できなかったエントリーにはない
+type WithSource<T> = T & { source?: string; };
 
 // 手動実行のときだけ date（YYYY-MM-DD）で対象日を指定する。EventBridge Scheduler からは指定せず、前日を対象にする
 interface DigestEvent {
@@ -119,8 +120,11 @@ const parseDate = (date: string): Temporal.PlainDate => {
 };
 
 // 件数が少ないため、インデックスを作らずに Scan で絞り込む
-const scanPosts = async <T extends { posted_at: number; }>(tableName: string, period: Period): Promise<T[]> => {
-  const posts: T[] = [];
+const scanPosts = async <T extends { posted_at: number; }>(
+  tableName: string,
+  period: Period,
+): Promise<WithSource<T>[]> => {
+  const posts: WithSource<T>[] = [];
   let exclusiveStartKey: Record<string, unknown> | undefined;
   // ページ送りの全体にかける
   const abortSignal = AbortSignal.timeout(SCAN_TIMEOUT_MS);
@@ -128,12 +132,17 @@ const scanPosts = async <T extends { posted_at: number; }>(tableName: string, pe
   do {
     const response = await dynamoClient.send(new ScanCommand({
       TableName: tableName,
-      ProjectionExpression: 'post',
+      ProjectionExpression: 'post, #source',
       FilterExpression: 'post.posted_at >= :start AND post.posted_at < :end',
+      // source は DynamoDB の予約語のため
+      ExpressionAttributeNames: { '#source': 'source' },
       ExpressionAttributeValues: { ':start': period.start, ':end': period.end },
       ExclusiveStartKey: exclusiveStartKey,
     }), { abortSignal });
-    posts.push(...(response.Items ?? []).map((item) => item.post as T));
+    posts.push(...(response.Items ?? []).map((item) => ({
+      ...item.post as T,
+      source: item.source as string | undefined,
+    })));
     exclusiveStartKey = response.LastEvaluatedKey;
   } while (exclusiveStartKey);
 

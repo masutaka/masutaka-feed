@@ -27,6 +27,7 @@ const NOW = new Date('2026-11-29T07:00:00+09:00');
 const START = Date.parse('2026-11-28T00:00:00+09:00') / 1000;
 const END = Date.parse('2026-11-29T00:00:00+09:00') / 1000;
 
+// source は、Subscriber が書いた source 属性として返す
 type Post = Record<string, unknown>;
 
 interface Options {
@@ -42,6 +43,8 @@ interface Options {
 interface Scan {
   tableName: string;
   values: Record<string, unknown>;
+  projection: string;
+  names?: Record<string, string>;
 }
 
 interface Result {
@@ -80,12 +83,17 @@ const run = async (options: Options = {}): Promise<Result> => {
 
   mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: ScanCommand) => {
     const tableName = command.input.TableName!;
-    result.scans.push({ tableName, values: command.input.ExpressionAttributeValues! });
+    result.scans.push({
+      tableName,
+      values: command.input.ExpressionAttributeValues!,
+      projection: command.input.ProjectionExpression!,
+      names: command.input.ExpressionAttributeNames,
+    });
     const page = Number(command.input.ExclusiveStartKey?.page ?? 0);
     const tablePages = pages[tableName];
     return {
       // eslint-disable-next-line @typescript-eslint/naming-convention -- DynamoDB の API のフィールド名に合わせる
-      Items: tablePages[page].map((post) => ({ post })),
+      Items: tablePages[page].map(({ source, ...post }) => ({ post, ...(source !== undefined && { source }) })),
       // eslint-disable-next-line @typescript-eslint/naming-convention -- DynamoDB の API のフィールド名に合わせる
       LastEvaluatedKey: page + 1 < tablePages.length ? { page: page + 1 } : undefined,
     };
@@ -159,6 +167,16 @@ describe('対象の期間', () => {
         { tableName: 'hatebu-state', values: { ':start': START, ':end': END } },
       ],
     );
+  });
+
+  it('post 属性と source 属性を読む', async () => {
+    const result = await run(ALL);
+    for (const { projection, names } of result.scans) {
+      assert.deepEqual(
+        projection.split(', ').map((name) => names?.[name] ?? name).toSorted(),
+        ['post', 'source'],
+      );
+    }
   });
 
   it('件名に前日の日付を入れる', async () => {

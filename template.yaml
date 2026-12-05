@@ -289,7 +289,7 @@ Resources:
     Properties:
       CodeUri: github/notifier/
       # Globals の60秒のままにしないのは、Pushover を最大10秒待つ分だけ Mastodon の投稿に使える時間が減るため
-      # README の取得と Bedrock の呼び出しにも github/notifier/introduction.ts でタイムアウトを設けて、この時間に収めている
+      # DynamoDB と Bedrock の呼び出しにも github/notifier/ でタイムアウトを設けて、この時間に収めている
       Timeout: 75 # seconds
       Events:
         GitHubQueueEvent:
@@ -314,6 +314,8 @@ Resources:
           STATE_TABLE_NAME: !Ref GitHubStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBReadPolicy:
+            TableName: !Ref GitHubStateTable
         - DynamoDBWritePolicy:
             TableName: !Ref GitHubStateTable
   HatebuNotifierFunction:
@@ -328,7 +330,7 @@ Resources:
           - index.ts
     Properties:
       CodeUri: hatebu/notifier/
-      # Globals の60秒から延ばさないのは、記事の取得と Bedrock の呼び出しに hatebu/notifier/summary.ts でタイムアウトを設けて収めているため
+      # Globals の60秒から延ばさないのは、DynamoDB と Bedrock の呼び出しに hatebu/notifier/ でタイムアウトを設けて収めているため
       Events:
         HatebuQueueEvent:
           Type: SQS
@@ -349,6 +351,8 @@ Resources:
           STATE_TABLE_NAME: !Ref HatebuStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBReadPolicy:
+            TableName: !Ref HatebuStateTable
         - DynamoDBWritePolicy:
             TableName: !Ref HatebuStateTable
 

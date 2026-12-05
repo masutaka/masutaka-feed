@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, before, describe, it, mock } from 'node:test';
 import type { Context, SQSEvent } from 'aws-lambda';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
-import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 const MASTODON_URL = 'https://mastodon.example';
 
@@ -36,15 +36,21 @@ interface Entry {
 }
 
 interface Fakes {
-  readme: () => Promise<Response>;
+  // Subscriber が項目の source 属性に書いた README。undefined なら属性がない
+  source: string | undefined;
+  // DynamoDB の読み込み
+  dynamodbRead: () => Promise<void>;
   // Bedrock の応答の本文（JSON の文字列）
   bedrock: () => Promise<string>;
+  // DynamoDB への書き込み
   dynamodb: () => Promise<void>;
 }
 
 interface Result {
   statuses: string[];
   readmes: string[];
+  // DynamoDB から読んだ項目
+  reads: GetCommand['input'][];
   // DynamoDB に書き足した投稿の記録
   posts: { entryId: string; post: Record<string, unknown>; }[];
   warnings: string[];
@@ -70,8 +76,9 @@ const extractReadme = (command: InvokeModelCommand): string => {
 };
 
 const run = async (entry: Entry, fakes: Partial<Fakes> = {}): Promise<Result> => {
-  const result: Result = { statuses: [], readmes: [], posts: [], warnings: [] };
-  const readme = fakes.readme ?? (async () => new Response('# README'));
+  const result: Result = { statuses: [], readmes: [], reads: [], posts: [], warnings: [] };
+  const source = 'source' in fakes ? fakes.source : '# README';
+  const dynamodbRead = fakes.dynamodbRead ?? (async () => {});
   const bedrock = fakes.bedrock ?? (async () => claudeResponse('紹介文'));
   const dynamodb = fakes.dynamodb ?? (async () => {});
 
@@ -82,9 +89,6 @@ const run = async (entry: Entry, fakes: Partial<Fakes> = {}): Promise<Result> =>
 
   mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
     const request = new Request(input);
-    if (new URL(request.url).hostname === 'raw.githubusercontent.com') {
-      return await readme();
-    }
     if (request.url.startsWith(`${MASTODON_URL}/`)) {
       result.statuses.push(((await request.json()) as { status: string; }).status);
       return Response.json({ id: '1' });
@@ -98,9 +102,15 @@ const run = async (entry: Entry, fakes: Partial<Fakes> = {}): Promise<Result> =>
     return { body: new TextEncoder().encode(await bedrock()) };
   });
 
-  mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: UpdateCommand) => {
-    await dynamodb();
+  mock.method(DynamoDBDocumentClient.prototype, 'send', async (command: GetCommand | UpdateCommand) => {
     assert.equal(command.input.TableName, 'github-state');
+    if (command instanceof GetCommand) {
+      result.reads.push(command.input);
+      await dynamodbRead();
+      // eslint-disable-next-line @typescript-eslint/naming-convention -- DynamoDB の API のフィールド名に合わせる
+      return { Item: source !== undefined ? { source } : {} };
+    }
+    await dynamodb();
     result.posts.push({
       entryId: command.input.Key!.entry_id as string,
       post: command.input.ExpressionAttributeValues![':post'] as Record<string, unknown>,
@@ -128,38 +138,49 @@ const assertWithoutIntroduction = (result: Result, reason: string): void => {
   );
 };
 
-describe('イベントの種類', () => {
-  for (const kind of ['star', 'ForkEvent', 'visibility_repo']) {
-    it(`${kind} のイベントには紹介文を添える`, async () => {
-      const entry = { ...STAR, entryId: `tag:github.com,2008:${kind}/1` };
-      const result = await run(entry);
-      assert.deepEqual(result.statuses, [withIntroduction('紹介文', entry)]);
-    });
-  }
+describe('README の有無', () => {
+  it('README があれば紹介文を添える', async () => {
+    const result = await run(STAR);
+    assert.deepEqual(result.statuses, [withIntroduction('紹介文')]);
+    assert.deepEqual(result.readmes, ['# README']);
+  });
 
-  it('ほかのイベントには紹介文を添えず、README も取得しない', async () => {
+  it('README がなければ紹介文を添えず、Bedrock も呼ばない', async () => {
     const entry = { ...STAR, entryId: 'tag:github.com,2008:CreateEvent/1' };
-    const readme = mock.fn(async () => new Response('# README'));
-    const result = await run(entry, { readme });
+    const result = await run(entry, { source: undefined });
     assert.deepEqual(result.statuses, [withoutIntroduction(entry)]);
-    assert.equal(readme.mock.callCount(), 0);
+    assert.deepEqual(result.readmes, []);
+  });
+});
+
+describe('README の読み込み', () => {
+  it('Subscriber が直前に書いた README を読めるよう、強い整合性で読む', async () => {
+    const result = await run(STAR);
+    assert.equal(result.reads.length, 1);
+    assert.deepEqual(result.reads[0].Key, { entry_id: STAR.entryId }); // eslint-disable-line @typescript-eslint/naming-convention -- テーブルの属性名に合わせる
+    assert.equal(result.reads[0].ConsistentRead, true);
+  });
+
+  it('読み込みに失敗しても、紹介なしで投稿する', async () => {
+    const result = await run(STAR, { dynamodbRead: async () => { throw new Error('ProvisionedThroughputExceededException'); } });
+    assert.deepEqual(result.statuses, [withoutIntroduction()]);
+    assert.ok(result.warnings.some((warning) => warning.includes('Failed to read source')));
   });
 
   for (const kind of ['pr_merged', 'publish_release']) {
-    it(`${kind} のイベントは投稿しない`, async () => {
+    it(`${kind} のイベントは、README を読まず、投稿もしない`, async () => {
       const result = await run({ ...STAR, entryId: `tag:github.com,2008:${kind}/1` });
+      assert.deepEqual(result.reads, []);
       assert.deepEqual(result.statuses, []);
     });
   }
 });
 
 describe('Bedrock を止めたとき', () => {
-  it('BEDROCK_ENABLED が false なら紹介文を添えず、README も取得しない', async () => {
+  it('BEDROCK_ENABLED が false なら紹介文を添えない', async () => {
     process.env.BEDROCK_ENABLED = 'false';
-    const readme = mock.fn(async () => new Response('# README'));
-    const result = await run(STAR, { readme });
+    const result = await run(STAR);
     assertWithoutIntroduction(result, 'bedrock-disabled');
-    assert.equal(readme.mock.callCount(), 0);
     assert.deepEqual(result.readmes, []);
   });
 
@@ -167,34 +188,6 @@ describe('Bedrock を止めたとき', () => {
     process.env.BEDROCK_ENABLED = 'true';
     const result = await run(STAR);
     assert.deepEqual(result.statuses, [withIntroduction('紹介文')]);
-  });
-});
-
-describe('HTML コメントの除去', () => {
-  const readmeOf = async (text: string): Promise<string[]> =>
-    (await run(STAR, { readme: async () => new Response(text) })).readmes;
-
-  it('複数のコメントを取り除く', async () => {
-    assert.deepEqual(await readmeOf('a<!-- x -->b<!--\ny\n-->c'), ['abc']);
-  });
-
-  it('閉じのないコメントから後ろを捨てる', async () => {
-    assert.deepEqual(await readmeOf('a<!-- x -->b<!-- y'), ['ab']);
-  });
-
-  it('16 KiB を超えた分は捨てる', async () => {
-    assert.deepEqual(await readmeOf(`${'a'.repeat(16 * 1024)}b`), ['a'.repeat(16 * 1024)]);
-  });
-
-  it('16 KiB の境界をまたぐコメントは、閉じのないコメントとして捨てる', async () => {
-    const text = `${'a'.repeat(16 * 1024 - 5)}<!-- x -->b`;
-    assert.deepEqual(await readmeOf(text), ['a'.repeat(16 * 1024 - 5)]);
-  });
-
-  it('コメントだけの README は、README なしとして紹介なしで投稿する', async () => {
-    const result = await run(STAR, { readme: async () => new Response('<!-- x -->\n') });
-    assert.deepEqual(result.readmes, []);
-    assertWithoutIntroduction(result, 'no-readme');
   });
 });
 
@@ -294,21 +287,6 @@ describe('Mastodon の文字数', () => {
 });
 
 describe('紹介文を作れないときは紹介なしで投稿する', () => {
-  it('README がない', async () => {
-    const result = await run(STAR, { readme: async () => new Response('Not Found', { status: 404 }) });
-    assertWithoutIntroduction(result, 'no-readme');
-  });
-
-  it('README の取得がエラーを返す', async () => {
-    const result = await run(STAR, { readme: async () => new Response('Error', { status: 500 }) });
-    assertWithoutIntroduction(result, 'readme-fetch-failed');
-  });
-
-  it('README の取得が失敗する', async () => {
-    const result = await run(STAR, { readme: async () => { throw new TypeError('fetch failed'); } });
-    assertWithoutIntroduction(result, 'readme-fetch-failed');
-  });
-
   it('Bedrock の呼び出しが失敗する', async () => {
     const result = await run(STAR, { bedrock: async () => { throw new Error('ThrottlingException'); } });
     assertWithoutIntroduction(result, 'bedrock-failed');
@@ -330,46 +308,20 @@ describe('投稿の記録', () => {
       return { entryId, post: rest };
     });
 
-  it('投稿したら、タイトル・URL・README を記録する', async () => {
+  it('投稿したら、タイトルと URL を記録する', async () => {
     const result = await run(STAR);
     assert.deepEqual(postsOf(result), [{
       entryId: STAR.entryId,
-      post: { title: STAR.entryTitle, url: STAR.entryUrl, source: '# README' },
-    }]);
-  });
-
-  it('紹介文の対象でないイベントは、README なしで記録する', async () => {
-    const entry = { ...STAR, entryId: 'tag:github.com,2008:CreateEvent/1' };
-    const result = await run(entry);
-    assert.deepEqual(postsOf(result), [{
-      entryId: entry.entryId,
       post: { title: STAR.entryTitle, url: STAR.entryUrl },
     }]);
   });
 
   it('started following のイベントは、投稿に使った URL を記録する', async () => {
     const entry = { ...STAR, entryId: 'tag:github.com,2008:FollowEvent/1', entryTitle: 'alice started following bob' };
-    const result = await run(entry);
+    const result = await run(entry, { source: undefined });
     assert.deepEqual(postsOf(result), [{
       entryId: entry.entryId,
       post: { title: entry.entryTitle, url: 'https://github.com/alice' },
-    }]);
-  });
-
-  it('紹介文を作れなくても、取得した README は記録する', async () => {
-    const result = await run(STAR, { bedrock: async () => { throw new Error('ThrottlingException'); } });
-    assert.deepEqual(postsOf(result), [{
-      entryId: STAR.entryId,
-      post: { title: STAR.entryTitle, url: STAR.entryUrl, source: '# README' },
-    }]);
-  });
-
-  it('BEDROCK_ENABLED が false なら、README なしで記録する', async () => {
-    process.env.BEDROCK_ENABLED = 'false';
-    const result = await run(STAR);
-    assert.deepEqual(postsOf(result), [{
-      entryId: STAR.entryId,
-      post: { title: STAR.entryTitle, url: STAR.entryUrl },
     }]);
   });
 
