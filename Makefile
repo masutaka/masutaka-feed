@@ -47,7 +47,9 @@ lint-tsc:
 test:
 	@$(MAKE) -w -C digest test
 	@$(MAKE) -w -C github/notifier test
+	@$(MAKE) -w -C github/subscriber test
 	@$(MAKE) -w -C hatebu/notifier test
+	@$(MAKE) -w -C hatebu/subscriber test
 
 .PHONY: list-resources
 list-resources:
