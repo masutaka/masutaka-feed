@@ -172,6 +172,10 @@ Resources:
     Properties:
       CodeUri: github/subscriber/
       Description: GitHub feed subscriber Lambda function
+      # README を取得し終えてから SQS に送るため、取得の途中でタイムアウトすると新着を1件も送れない。無料枠に収まるため、ゆとりを持たせる。
+      # Timeout を5分より短くするのは、5分おきの実行が重なると同じ新着を2回送り、FIFO の重複排除（5分間）を過ぎて二重に投稿されうるため
+      Timeout: 180 # seconds
+      MemorySize: 1024 # MB
       Environment:
         Variables:
           FEED_URL: !Ref GitHubFeedUrl
@@ -195,6 +199,9 @@ Resources:
     Properties:
       CodeUri: hatebu/subscriber/
       Description: Hatebu feed subscriber Lambda function
+      # 記事を取得し終えてから SQS に送るため、取得の途中でタイムアウトすると新着を1件も送れない。無料枠に収まるため、ゆとりを持たせる
+      Timeout: 180 # seconds
+      MemorySize: 1024 # MB
       Environment:
         Variables:
           FEED_URL: !Ref HatebuFeedUrl

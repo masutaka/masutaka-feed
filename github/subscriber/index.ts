@@ -3,6 +3,7 @@ import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { hash } from 'node:crypto';
 import Parser from 'rss-parser'; // eslint-disable-line @typescript-eslint/naming-convention
+import { fetchReadme, isReadmeTarget, parseRepositoryUrl } from './readme';
 
 interface GitHubFeedItem {
   // masutaka.private.atom 定義
@@ -27,6 +28,12 @@ interface QueueMessage {
   entryUrl: string;
 }
 
+interface NewEntry {
+  entryId: string;
+  item: GitHubFeedItem;
+  url: string;
+}
+
 const FEED_URL = process.env.FEED_URL!;
 const STATE_TABLE_NAME = process.env.STATE_TABLE_NAME!;
 const QUEUE_URL = process.env.QUEUE_URL!;
@@ -47,20 +54,13 @@ export const handler = async (): Promise<void> => {
     console.info(`Processing ${feed.items.length} feed items`);
 
     // フィードは新しい順に並んでいるため、古い順に投稿されるよう逆順に処理する
-    for (const item of feed.items.toReversed()) {
-      const entryId = item.id?.trim();
-      if (!entryId) {
-        console.warn('Skipping item without ID or with empty ID:', item);
-        continue;
-      }
+    const entries = await findNewEntries(feed.items.toReversed());
 
-      const isNew = await checkIfNewEntry(entryId, STATE_TABLE_NAME);
+    // 順に取得しないのは、新着が多いときに取得の時間が積み重なるため
+    const sources = await Promise.all(entries.map(fetchSource));
 
-      if (isNew) {
-        await processNewEntry(entryId, item, QUEUE_URL, STATE_TABLE_NAME);
-      } else {
-        console.info(`Skipping already processed entry: ${entryId}`);
-      }
+    for (const [index, entry] of entries.entries()) {
+      await processNewEntry(entry, sources[index]);
     }
 
     console.info('Feed subscription completed successfully');
@@ -70,43 +70,93 @@ export const handler = async (): Promise<void> => {
   }
 };
 
-const checkIfNewEntry = async (entryId: string, tableName: string): Promise<boolean> => {
+const findNewEntries = async (items: GitHubFeedItem[]): Promise<NewEntry[]> => {
+  const entries: NewEntry[] = [];
+
+  for (const item of items) {
+    const entryId = item.id?.trim();
+    if (!entryId) {
+      console.warn('Skipping item without ID or with empty ID:', item);
+      continue;
+    }
+
+    if (await checkIfNewEntry(entryId)) {
+      entries.push({ entryId, item, url: toAbsoluteUrl(item.link) });
+    } else {
+      console.info(`Skipping already processed entry: ${entryId}`);
+    }
+  }
+
+  return entries;
+};
+
+// ワークアラウンド: フィードの URL が相対パスのことがあるため
+const toAbsoluteUrl = (url: string): string => {
+  if (!url.startsWith('/')) {
+    return url;
+  }
+  const absoluteUrl = `https://github.com${url}`;
+  console.warn(`[Workaround] Converted relative path to full URL: ${absoluteUrl}`);
+  return absoluteUrl;
+};
+
+// 項目があるかで判定しないのは、項目を書いた後に SQS への送信が失敗したエントリーを、二度と送らなくなるため
+const checkIfNewEntry = async (entryId: string): Promise<boolean> => {
   try {
     const result = await dynamoClient.send(new GetCommand({
-      TableName: tableName,
-      Key: { entry_id: entryId }
+      TableName: STATE_TABLE_NAME,
+      Key: { entry_id: entryId },
+      ProjectionExpression: 'processed_at',
     }));
-    return !result.Item;
+    return result.Item?.processed_at === undefined;
   } catch (error) {
     console.error(`Error checking entry ${entryId}:`, error);
     throw error;
   }
 };
 
-const processNewEntry = async (
-  entryId: string,
-  item: GitHubFeedItem,
-  queueUrl: string,
-  tableName: string
-): Promise<void> => {
+// 取得できなくても README なしで送る。送信を止めると、後続のエントリーも止まるため
+const fetchSource = async ({ entryId, url }: NewEntry): Promise<string | undefined> => {
+  if (!isReadmeTarget(entryId)) {
+    return undefined;
+  }
+
+  const repository = parseRepositoryUrl(url);
+  if (!repository) {
+    console.warn(`Sending without README (unexpected repository URL): ${url}`);
+    return undefined;
+  }
+
+  try {
+    return await fetchReadme(repository);
+  } catch (error) {
+    console.warn(`Sending without README (${url}):`, error);
+    return undefined;
+  }
+};
+
+const processNewEntry = async ({ entryId, item, url }: NewEntry, source: string | undefined): Promise<void> => {
   console.info(`Processing new entry: ${entryId}`);
 
   const message: QueueMessage = {
     entryId,
     entryTitle: item.title,
-    entryUrl: item.link
+    entryUrl: url,
   };
 
   try {
+    // 送る前に書くのは、送った後だと、書く前に Notifier が動いて README を読めないことがあるため
+    await saveEntry(entryId, item, source);
+
     await sqsClient.send(new SendMessageCommand({
-      QueueUrl: queueUrl,
+      QueueUrl: QUEUE_URL,
       MessageBody: JSON.stringify(message),
       MessageGroupId: MESSAGE_GROUP_ID,
       // MessageDeduplicationId は 128 文字までで、使える文字も限られるため、entry ID のハッシュ値を使う
       MessageDeduplicationId: hash('sha256', entryId),
     }));
 
-    await markAsProcessed(entryId, item, tableName);
+    await markAsProcessed(entryId);
     console.info(`Successfully processed entry: ${entryId}`);
   } catch (error) {
     console.error(`Failed to process entry ${entryId}:`, error);
@@ -114,21 +164,36 @@ const processNewEntry = async (
   }
 };
 
-// PutItem にしないのは、SQS に送った後に書くため、先に動いた Notifier が書き足した属性を消してしまうため
-const markAsProcessed = async (entryId: string, item: GitHubFeedItem, tableName: string): Promise<void> => {
+// PutItem にしないのは、送信の応答だけが失敗して次の実行で書き直すときに、先に動いた Notifier が書き足した属性を消してしまうため。
+// ttl をここで書くのは、送信に失敗し続けた項目も、消えずに残り続けないようにするため
+const saveEntry = async (entryId: string, item: GitHubFeedItem, source: string | undefined): Promise<void> => {
   const now = Math.floor(Date.now() / 1000);
   try {
     await dynamoClient.send(new UpdateCommand({
-      TableName: tableName,
+      TableName: STATE_TABLE_NAME,
       Key: { entry_id: entryId },
-      UpdateExpression: 'SET processed_at = :processedAt, entry_data = :entryData, #ttl = :ttl',
-      // ttl は DynamoDB の予約語のため
-      ExpressionAttributeNames: { '#ttl': 'ttl' },
+      UpdateExpression: `SET entry_data = :entryData, #ttl = :ttl${source !== undefined ? ', #source = :source' : ''}`,
+      // ttl と source は DynamoDB の予約語のため
+      ExpressionAttributeNames: { '#ttl': 'ttl', ...(source !== undefined && { '#source': 'source' }) },
       ExpressionAttributeValues: {
-        ':processedAt': now,
         ':entryData': item,
         ':ttl': now + (30 * 24 * 60 * 60),  // 30日後に削除。github/notifier/index.ts の POST_TTL_SECONDS と合わせること
+        ...(source !== undefined && { ':source': source }),
       },
+    }));
+  } catch (error) {
+    console.error(`Error saving entry ${entryId}:`, error);
+    throw error;
+  }
+};
+
+const markAsProcessed = async (entryId: string): Promise<void> => {
+  try {
+    await dynamoClient.send(new UpdateCommand({
+      TableName: STATE_TABLE_NAME,
+      Key: { entry_id: entryId },
+      UpdateExpression: 'SET processed_at = :processedAt',
+      ExpressionAttributeValues: { ':processedAt': Math.floor(Date.now() / 1000) },
     }));
   } catch (error) {
     console.error(`Error marking entry ${entryId} as processed:`, error);
