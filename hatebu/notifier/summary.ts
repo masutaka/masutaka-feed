@@ -1,19 +1,9 @@
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
 import { randomUUID } from 'node:crypto';
-import { fetchArticleText, UnsafeUrlError } from './article';
 
-// article は、取得できていれば要約を作れなくても返す。ダイジェストの材料にするため。
-// unreadable-article で返さないのは、モデルが読み取れないとした本文は、ダイジェストの材料にもならないため
 export type SummaryResult =
-  | { ok: true; summary: string; article: string; }
-  | {
-    ok: false;
-    reason:
-      'article-fetch-failed' | 'bedrock-disabled' | 'bedrock-failed' | 'invalid-output' |
-      'no-article' | 'unreadable-article' | 'unsafe-url';
-    detail: unknown;
-    article?: string;
-  };
+  | { ok: true; summary: string; }
+  | { ok: false; reason: 'bedrock-disabled' | 'bedrock-failed' | 'invalid-output' | 'unreadable-article'; detail: unknown; };
 
 // モデル ID をコードに書かないのは、template.yaml の Mappings で IAM ポリシーと同じモデルにするため
 const BEDROCK_MODEL_ID = process.env.BEDROCK_MODEL_ID!;
@@ -25,8 +15,7 @@ const BEDROCK_MAX_TOKENS = 300;
 const BEDROCK_MAX_ATTEMPTS = 2;
 
 // Lambda の Timeout に任せないのは、Lambda 全体がタイムアウトすると要約なしで投稿するフォールバックが働かないため。
-// 本文の受信や再試行まで含めた全体にかける
-export const ARTICLE_TIMEOUT_MS = 10_000;
+// 再試行まで含めた全体にかける
 const BEDROCK_TIMEOUT_MS = 15_000;
 
 // プロンプトの120字に合わせないのは、指示しても超えることが多く、超えた要約も投稿するため
@@ -66,39 +55,30 @@ const FORBIDDEN_OUTPUT_REGEXP = new RegExp([
 
 const bedrockClient = new BedrockRuntimeClient({ maxAttempts: BEDROCK_MAX_ATTEMPTS });
 
-export const generateSummary = async (url: string, title: string): Promise<SummaryResult> => {
+// article は Subscriber が取得した記事の本文
+export const generateSummary = async (title: string, article: string): Promise<SummaryResult> => {
   // ほかの環境変数と違って呼び出しのたびに読むのは、テストで切り替えるため
   if (process.env.BEDROCK_ENABLED === 'false') {
-    return { ok: false, reason: 'bedrock-disabled', detail: url };
-  }
-
-  let article: string | undefined;
-  try {
-    article = await fetchArticleText(url, AbortSignal.timeout(ARTICLE_TIMEOUT_MS));
-  } catch (error) {
-    return { ok: false, reason: error instanceof UnsafeUrlError ? 'unsafe-url' : 'article-fetch-failed', detail: error };
-  }
-  if (article === undefined) {
-    return { ok: false, reason: 'no-article', detail: url };
+    return { ok: false, reason: 'bedrock-disabled', detail: title };
   }
 
   let response: ClaudeResponse;
   try {
     response = await summarize(title, article);
   } catch (error) {
-    return { ok: false, reason: 'bedrock-failed', detail: error, article };
+    return { ok: false, reason: 'bedrock-failed', detail: error };
   }
 
   // end_turn 以外を使わないのは、max_tokens で途切れた文や、refusal で断られた文のため。
   // 「。」をプロンプトだけに任せないのは、指示しても付くことがあるため
   const summary = extractText(response).trim().replace(/。$/u, '');
   if (response.stop_reason === 'end_turn' && summary === NO_SUMMARY) {
-    return { ok: false, reason: 'unreadable-article', detail: url };
+    return { ok: false, reason: 'unreadable-article', detail: title };
   }
   if (response.stop_reason !== 'end_turn' || !isValidSummary(summary)) {
-    return { ok: false, reason: 'invalid-output', detail: response, article };
+    return { ok: false, reason: 'invalid-output', detail: response };
   }
-  return { ok: true, summary, article };
+  return { ok: true, summary };
 };
 
 /* eslint-disable @typescript-eslint/naming-convention -- Bedrock の Anthropic Messages API のフィールド名に合わせる */

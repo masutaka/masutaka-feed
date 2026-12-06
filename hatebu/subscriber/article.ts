@@ -2,13 +2,17 @@ import { lookup as dnsLookup } from 'node:dns';
 import { IncomingMessage, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP, LookupFunction } from 'node:net';
+import { PermanentError, withRetry } from './retry';
 
-export class UnsafeUrlError extends Error {}
+export class UnsafeUrlError extends PermanentError {}
 
 // 数十 KiB で打ち切らないのは、head だけで数百 KiB になるページがあり、本文に届かないため
 const ARTICLE_MAX_BYTES = 1024 * 1024;
 const ARTICLE_MAX_LENGTH = 3000;
 const MAX_REDIRECTS = 3;
+
+// 本文の受信まで含めた1回の取得にかける。リトライを合わせて最大47秒（10秒 × 4回 + 待ち7秒）になる
+const ARTICLE_TIMEOUT_MS = 10_000;
 
 // User-Agent を省かないのは、ないと拒否するサイトがあるため
 const USER_AGENT = 'Mozilla/5.0 (compatible)';
@@ -38,13 +42,21 @@ const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
 };
 
-export const fetchArticleText = async (url: string, signal: AbortSignal): Promise<string | undefined> => {
-  const response = await getFollowingRedirects(new URL(url), signal);
+// HTML でないか、本文がなければ undefined を返す
+export const fetchArticle = async (url: string): Promise<string | undefined> => {
+  // リトライの外で URL を読むのは、読めない URL をリトライしないため
+  const parsedUrl = new URL(url);
+  return await withRetry(() => fetchArticleText(parsedUrl, AbortSignal.timeout(ARTICLE_TIMEOUT_MS)));
+};
+
+export const fetchArticleText = async (url: URL, signal: AbortSignal): Promise<string | undefined> => {
+  const response = await getFollowingRedirects(url, signal);
 
   const status = response.statusCode ?? 0;
   if (status < 200 || status >= 300) {
     response.destroy();
-    throw new Error(`Article fetch error: HTTP ${status}`);
+    const message = `Article fetch error: HTTP ${status}`;
+    throw status >= 500 ? new Error(message) : new PermanentError(message);
   }
 
   const contentType = response.headers['content-type'] ?? '';
@@ -72,7 +84,7 @@ const getFollowingRedirects = async (url: URL, signal: AbortSignal): Promise<Inc
     }
     response.destroy();
     if (redirects >= MAX_REDIRECTS) {
-      throw new Error(`Too many redirects: ${url}`);
+      throw new PermanentError(`Too many redirects: ${url}`);
     }
     current = new URL(location, current);
   }

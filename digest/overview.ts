@@ -11,7 +11,7 @@ export interface Material {
   title: string;
   url: string;
   comment?: string;
-  // Notifier が取得した README や記事の本文
+  // Subscriber が取得した README や記事の本文
   source?: string;
 }
 

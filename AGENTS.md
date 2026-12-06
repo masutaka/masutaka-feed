@@ -27,9 +27,18 @@ MessageGroupIdをキューごとに固定して全体の順序を保つため、
 
 ### DynamoDBテーブル
 
-どちらの Notifier も、投稿したら項目に `post` 属性（投稿の時刻・タイトル・URL と、取得した README や記事の本文）を書き足す。ダイジェストはこれを読む。
+属性ごとに、どの Lambda が書き、どれが読むかは、README.md の「DynamoDB」の節に書いている。
 
-Subscriber と Notifier は、それぞれ `UpdateItem` で同じ項目に属性を書く。Subscriber は SQS に送ってから書くため、`PutItem` にすると先に動いた Notifier の `post` 属性を消してしまう。
+- Subscriber は、本文（`source` 属性）を SQS に送る前に書く。送った後だと、書く前に Notifier が動いて本文を読めないことがあるため。Notifier は `ConsistentRead` で読む
+- 新着かどうかは、項目があるかではなく、`processed_at` と `post` のどちらもないかで判定する。項目を書いた後に送信が失敗したエントリーを、二度と送らなくならないようにするため
+  - `post` も見るのは、送信の後に `processed_at` を書けなくても、Notifier が投稿済みなら送り直さないため。5分を過ぎて送り直すと、FIFO の重複排除でも弾かれず、二重に投稿される
+- Subscriber と Notifier は `UpdateItem` で同じ項目に書く。Subscriber は SQS に送ってからも書くため、`PutItem` にすると先に動いた Notifier の `post` 属性を消してしまう
+
+### 本文の取得
+
+- README と記事の本文は、フィードのエントリーに紐づくため Subscriber が取得する
+- Subscriber の Timeout は5分より短くする。GitHub の Subscriber は5分おきに動き、実行が重なると同じ新着を2回送りうる。FIFO の重複排除の期間は5分間のため、二重に投稿されることがある
+- GitHub の絞り込み（`GH_TITLE_IGNORE_REGEXP` など）は Notifier で行う。投稿しないイベントでも README を取得することは受け入れる
 
 ### CloudWatchアラーム
 
@@ -50,7 +59,7 @@ DLQのアラームは、DLQにメッセージが残っている間はALARMのま
 
 ### リポジトリの紹介文（star, fork, public のイベント）
 
-- GitHub の表示では見えない指示を手軽に仕込めないよう、README の HTML コメントは取り除いてから渡す。ただし、表示されない書き方はほかにもある
+- GitHub の表示では見えない指示を手軽に仕込めないよう、Subscriber で README の HTML コメントを取り除いてから記録する。ただし、表示されない書き方はほかにもある
 
 ### 記事の要約（コメントのないはてブ）
 
@@ -60,8 +69,8 @@ DLQのアラームは、DLQにメッセージが残っている間はALARMのま
 ### 日次ダイジェスト
 
 - 対象は、前日の 0:00〜24:00（JST）に Notifier が投稿したもの。Notifier の絞り込みをダイジェストで繰り返さずに済み、DLQ に移って投稿されなかったものも入らない
-- 総括の材料は、Notifier が取得した README や記事の本文。ダイジェストでは URL の中身を取りに行かない。取得や SSRF 対策が Notifier と重複するため
-  - はてブの Notifier は、要約を付けないコメントのあるブックマークでも、投稿の後に記事を取得して記録する
+- 総括の材料は、Subscriber が取得した README や記事の本文（`source` 属性）。ダイジェストでは URL の中身を取りに行かない。取得や SSRF 対策が Subscriber と重複するため
+  - はてブの Subscriber は、要約を付けないコメントのあるブックマークでも、記事を取得して記録する
   - 本文のないエントリー（star・fork・public 以外のイベント、取得に失敗したものなど）は、タイトルとコメントだけで総括に含める
 - 自分のシステムから届くメールは信じやすいため、総括に URL らしき文字列があれば捨てる。送り先は自分のメールだけなので、メンションやハッシュタグなど Mastodon の投稿のような検証はしない。すべての URL を防げるわけではない
 - 総括は1日分をまとめて1回の呼び出しで作る。作れなければ、一覧だけで送る
@@ -75,7 +84,7 @@ DLQのアラームは、DLQにメッセージが残っている間はALARMのま
 
 ### Bedrock の停止
 
-GitHub Actions variable の `BEDROCK_ENABLED` は通常 `true` にしておく。Bedrock を止めたいとき（料金が予想外に上がったときなど）は `false` にして、Deploy ワークフローを手動で実行する。両方の Notifier が Bedrock を呼ばず、README や記事も取得せずに、紹介文・要約なしで投稿する。ダイジェストも総括なしの一覧だけで送る。
+GitHub Actions variable の `BEDROCK_ENABLED` は通常 `true` にしておく。Bedrock を止めたいとき（料金が予想外に上がったときなど）は `false` にして、Deploy ワークフローを手動で実行する。両方の Notifier が Bedrock を呼ばずに、紹介文・要約なしで投稿する。ダイジェストも総括なしの一覧だけで送る。Subscriber は README や記事を取得し続ける。
 
 - 変数を変えただけでは反映されない。デプロイで Lambda の環境変数に渡すため
 - 未設定や、`true` と `false` 以外の値は、デプロイでエラーになる

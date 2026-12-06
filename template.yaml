@@ -172,6 +172,10 @@ Resources:
     Properties:
       CodeUri: github/subscriber/
       Description: GitHub feed subscriber Lambda function
+      # README を取得し終えてから SQS に送るため、取得の途中でタイムアウトすると新着を1件も送れない。無料枠に収まるため、ゆとりを持たせる。
+      # Timeout を5分より短くするのは、5分おきの実行が重なると同じ新着を2回送り、FIFO の重複排除（5分間）を過ぎて二重に投稿されうるため
+      Timeout: 180 # seconds
+      MemorySize: 1024 # MB
       Environment:
         Variables:
           FEED_URL: !Ref GitHubFeedUrl
@@ -195,6 +199,9 @@ Resources:
     Properties:
       CodeUri: hatebu/subscriber/
       Description: Hatebu feed subscriber Lambda function
+      # 記事を取得し終えてから SQS に送るため、取得の途中でタイムアウトすると新着を1件も送れない。無料枠に収まるため、ゆとりを持たせる
+      Timeout: 180 # seconds
+      MemorySize: 1024 # MB
       Environment:
         Variables:
           FEED_URL: !Ref HatebuFeedUrl
@@ -282,7 +289,7 @@ Resources:
     Properties:
       CodeUri: github/notifier/
       # Globals の60秒のままにしないのは、Pushover を最大10秒待つ分だけ Mastodon の投稿に使える時間が減るため
-      # README の取得と Bedrock の呼び出しにも github/notifier/introduction.ts でタイムアウトを設けて、この時間に収めている
+      # DynamoDB と Bedrock の呼び出しにも github/notifier/ でタイムアウトを設けて、この時間に収めている
       Timeout: 75 # seconds
       Events:
         GitHubQueueEvent:
@@ -307,6 +314,8 @@ Resources:
           STATE_TABLE_NAME: !Ref GitHubStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBReadPolicy:
+            TableName: !Ref GitHubStateTable
         - DynamoDBWritePolicy:
             TableName: !Ref GitHubStateTable
   HatebuNotifierFunction:
@@ -321,7 +330,7 @@ Resources:
           - index.ts
     Properties:
       CodeUri: hatebu/notifier/
-      # Globals の60秒から延ばさないのは、記事の取得と Bedrock の呼び出しに hatebu/notifier/summary.ts でタイムアウトを設けて収めているため
+      # Globals の60秒から延ばさないのは、DynamoDB と Bedrock の呼び出しに hatebu/notifier/ でタイムアウトを設けて収めているため
       Events:
         HatebuQueueEvent:
           Type: SQS
@@ -342,6 +351,8 @@ Resources:
           STATE_TABLE_NAME: !Ref HatebuStateTable
       Policies:
         - !Ref BedrockInvokeModelPolicy
+        - DynamoDBReadPolicy:
+            TableName: !Ref HatebuStateTable
         - DynamoDBWritePolicy:
             TableName: !Ref HatebuStateTable
 
