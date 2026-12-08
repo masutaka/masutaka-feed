@@ -2,11 +2,9 @@
 
 [![Test](https://github.com/masutaka/masutaka-feed/actions/workflows/test.yml/badge.svg?branch=main)][Test]
 [![Deploy - GitHub Actions](https://github.com/masutaka/masutaka-feed/actions/workflows/deploy.yml/badge.svg?branch=main)][Deploy]
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)][deepwiki]
 
 [Test]: https://github.com/masutaka/masutaka-feed/actions/workflows/test.yml?query=branch%3Amain
 [Deploy]: https://github.com/masutaka/masutaka-feed/actions/workflows/deploy.yml?query=branch%3Amain
-[DeepWiki]: https://deepwiki.com/masutaka/masutaka-feed
 
 個人の GitHub のアクティビティと、はてなブックマークのお気に入りを Mastodon に投稿するサーバーレスアプリケーション。前日に投稿したものは、AI の総括とともにメールでも届ける。
 
