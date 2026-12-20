@@ -1,19 +1,8 @@
 # AGENTS.md
 
-## 重要事項
+## 作業の完了条件
 
-**コード実装後は、必ず以下のコマンドが成功することを確認すること：**
-
-```bash
-# TypeScriptとESLintのエラーがないことを確認
-make lint
-```
-
-**サブディレクトリでコマンドを実行する場合は、サブシェルで実行し、実行後に自動的にリポジトリ直下に戻ること：**
-
-```bash
-(cd github/notifier && "any command")
-```
+コードを変えたら、`make lint` と `make test` が通ることを確かめる。Claude Code では、未コミットの変更があれば Stop hook（`.claude/hooks/on-stop.sh`）が両方を実行する。
 
 ## プロジェクト概要
 
