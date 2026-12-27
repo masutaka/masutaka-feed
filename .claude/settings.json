@@ -1,4 +1,10 @@
 {
+  "permissions": {
+    "deny": [
+      "Bash(aws cloudformation delete-stack *)",
+      "Bash(make deploy*)"
+    ]
+  },
   "hooks": {
     "Stop": [
       {
