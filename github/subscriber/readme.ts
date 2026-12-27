@@ -9,9 +9,25 @@ export interface Repository {
   name: string;
 }
 
+// どちらも優先順。場所は GitHub がリポジトリのページに表示する README と同じく、.github/、直下、docs/ の順にする。
+// https://docs.github.com/ja/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes
+// 一度にすべて取得しないのは、多くのリポジトリでは PRIMARY_PATHS のどちらかがあり、残りの取得が無駄になるため
+const PRIMARY_PATHS = ['.github/README.md', 'README.md'];
+const FALLBACK_PATHS = [
+  'readme.md',
+  'Readme.md',
+  'README',
+  'README.rst',
+  'README.adoc',
+  'README.org',
+  'README.txt',
+  'README.ja.md',
+  'docs/README.md',
+];
+
 const README_MAX_BYTES = 16 * 1024;
 
-// 本文の受信まで含めた1回の取得にかける。リトライを合わせて最大27秒（5秒 × 4回 + 待ち7秒）になる
+// 本文の受信まで含めた1回の取得にかける。リトライを合わせて最大27秒（5秒 × 4回 + 待ち7秒）、2段階で最大54秒になる
 const README_TIMEOUT_MS = 5_000;
 
 // owner は英数字とハイフン、リポジトリ名は英数字と「.」「_」「-」だけを許す
@@ -29,25 +45,49 @@ export const parseRepositoryUrl = (url: string): Repository | undefined => {
   return { owner: found[1], name: found[2] };
 };
 
-// README.md がないか、HTML コメントを除くと中身がなければ undefined を返す
-export const fetchReadme = async (repository: Repository): Promise<string | undefined> =>
-  await withRetry(() => fetchReadmeOnce(repository, AbortSignal.timeout(README_TIMEOUT_MS)));
+// README がないか、HTML コメントを除くと中身がなければ undefined を返す
+export const fetchReadme = async (repository: Repository): Promise<string | undefined> => {
+  const readme = await fetchFirst(repository, PRIMARY_PATHS) ?? await fetchFirst(repository, FALLBACK_PATHS);
+  if (readme === undefined) {
+    console.warn(`No README found: https://github.com/${repository.owner}/${repository.name}`);
+    return undefined;
+  }
+  return readme.trim() === '' ? undefined : readme;
+};
 
-const fetchReadmeOnce = async (repository: Repository, signal: AbortSignal): Promise<string | undefined> => {
-  const url = `https://raw.githubusercontent.com/${repository.owner}/${repository.name}/HEAD/README.md`;
+// 見つかったなかで優先順位が最も高いものを返す。すべて 404 なら undefined を返す。
+// 見つからずに取得の失敗があれば、README がないとは限らないため、undefined にせず例外を投げる
+const fetchFirst = async (repository: Repository, paths: string[]): Promise<string | undefined> => {
+  const results = await Promise.allSettled(paths.map((path) =>
+    withRetry(() => fetchFile(repository, path, AbortSignal.timeout(README_TIMEOUT_MS)))));
+
+  const found = results.find((result) => result.status === 'fulfilled' && result.value !== undefined);
+  if (found?.status === 'fulfilled') {
+    return found.value;
+  }
+
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed) {
+    throw failed.reason;
+  }
+  return undefined;
+};
+
+// 404 なら undefined を返す。中身がないときの空文字列とは区別する
+const fetchFile = async (repository: Repository, path: string, signal: AbortSignal): Promise<string | undefined> => {
+  const url = `https://raw.githubusercontent.com/${repository.owner}/${repository.name}/HEAD/${path}`;
   const response = await fetch(url, { signal });
 
   if (response.status === 404) {
     return undefined;
   }
   if (!response.ok || !response.body) {
-    const message = `README fetch error: HTTP ${response.status}`;
+    const message = `README fetch error (${path}): HTTP ${response.status}`;
     throw response.status >= 500 ? new Error(message) : new PermanentError(message);
   }
 
   // 上限で切ってから取り除くことで、切れ目で途切れたコメントも閉じなしとして捨てる
-  const readme = removeHtmlComments(await readLimitedText(response.body, README_MAX_BYTES));
-  return readme.trim() === '' ? undefined : readme;
+  return removeHtmlComments(await readLimitedText(response.body, README_MAX_BYTES));
 };
 
 // GitHub の表示では見えない指示を手軽に仕込めないよう、HTML コメントを取り除く。

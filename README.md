@@ -48,6 +48,8 @@ graph TD
 > star, fork, public のイベントの投稿には、README から生成した日本語の紹介文を添える。README の取得や紹介文の生成に失敗したら、紹介なしで投稿する。Pushover に送る内容は変えない。
 >
 > README は、Subscriber が新着を SQS に送る前に取得して DynamoDB に記録し、Notifier はそれを読む。
+>
+> README は `README.md` のほか、`README.rst` などの名前や、`.github/` と `docs/` からも探す。候補と優先順は `github/subscriber/readme.ts` にある。
 
 ## hatebu/
 
