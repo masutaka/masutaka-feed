@@ -4,6 +4,8 @@
 
 コードを変えたら、`make lint` と `make test` が通ることを確かめる。Claude Code では、未コミットの変更があれば Stop hook（`.claude/hooks/on-stop.sh`）が両方を実行する。
 
+`template.yaml` を変えたら、`make validate` も通ることを確かめる。Stop hook は `make validate` を実行しない。
+
 ## プロジェクト概要
 
 AWS SAMを使用したサーバーレスアプリケーション。構成図は @README.md 参照。リソースの定義は `template.yaml` にある。
