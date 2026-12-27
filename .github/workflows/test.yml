@@ -66,10 +66,18 @@ jobs:
       - *restore-node-modules
       - *make-setup
       - run: make test
+  validate:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - run: make validate
   pushover:
     name: pushover if failure
     if: github.ref_name == github.event.repository.default_branch && failure()
-    needs: [gh_action_lint, codeql, lint, test]
+    needs: [gh_action_lint, codeql, lint, test, validate]
     uses: masutaka/actions/.github/workflows/pushover.yml@main
     permissions: {}
     secrets:

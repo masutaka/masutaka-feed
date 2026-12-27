@@ -79,7 +79,7 @@ validate-envs:
 
 .PHONY: validate
 validate:
-	@$(SAM) validate
+	@$(SAM) validate --lint
 
 .PHONY: build
 build: validate
