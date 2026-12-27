@@ -61,7 +61,22 @@ const CREATE: Item = {
   link: 'https://github.com/masutaka/new',
 };
 
-const README_URL = 'https://raw.githubusercontent.com/owner/repo/HEAD/README.md';
+const README_BASE_URL = 'https://raw.githubusercontent.com/owner/repo/HEAD/';
+const README_PATH = 'README.md';
+const README_URL = `${README_BASE_URL}${README_PATH}`;
+const DOT_GITHUB_README_URL = `${README_BASE_URL}.github/README.md`;
+
+// 優先順
+const FALLBACK_PATHS = [
+  'readme.md', 'Readme.md', 'README', 'README.rst', 'README.adoc', 'README.org', 'README.txt', 'README.ja.md',
+  'docs/README.md',
+];
+
+// パスごとの応答を返す。書いていないパスは 404 にする
+const repositoryOf = (files: Record<string, () => Response>) => async (url: string): Promise<Response> => {
+  const path = url.replace(/^.*\/HEAD\//, '');
+  return files[path]?.() ?? new Response('Not Found', { status: 404 });
+};
 
 // リトライの待ち時間を進めながら、終わるまで待つ。失敗したら、その例外を返す
 const settle = async (promise: Promise<void>): Promise<unknown> => {
@@ -94,7 +109,7 @@ const run = async (options: Options): Promise<Result> => {
   const processed = new Set(options.processed ?? []);
   const unprocessed = new Set(options.unprocessed ?? []);
   const posted = new Set(options.posted ?? []);
-  const readme = options.readme ?? (async () => new Response('# README'));
+  const readme = options.readme ?? repositoryOf({ [README_PATH]: () => new Response('# README') });
   const sqs = options.sqs ?? (async () => {});
 
   mock.timers.enable({ apis: ['setTimeout'] });
@@ -195,14 +210,16 @@ describe('処理の順番', () => {
     const result = await run({ items: [newer, CREATE, STAR] });
     assert.deepEqual(result.calls, [
       `get:${STAR.id}`, `get:${CREATE.id}`, `get:${newer.id}`,
-      `readme:${README_URL}`, 'readme:https://raw.githubusercontent.com/owner/newer/HEAD/README.md',
+      `readme:${DOT_GITHUB_README_URL}`, `readme:${README_URL}`,
+      'readme:https://raw.githubusercontent.com/owner/newer/HEAD/.github/README.md',
+      'readme:https://raw.githubusercontent.com/owner/newer/HEAD/README.md',
       `update:${STAR.id}`, `sqs:${STAR.id}`, `update:${STAR.id}`,
       `update:${CREATE.id}`, `sqs:${CREATE.id}`, `update:${CREATE.id}`,
       `update:${newer.id}`, `sqs:${newer.id}`, `update:${newer.id}`,
     ]);
   });
 
-  it('README は並列に取得する', async () => {
+  it('README は、エントリーも候補も並列に取得する', async () => {
     const newer = { ...STAR, id: 'tag:github.com,2008:star/3', link: 'https://github.com/owner/newer' };
     const events: string[] = [];
     const readme = async (url: string): Promise<Response> => {
@@ -212,7 +229,9 @@ describe('処理の順番', () => {
       return new Response('# README');
     };
     await run({ items: [newer, STAR], readme });
-    assert.deepEqual(events.map((event) => event.split(':')[0]), ['start', 'start', 'end', 'end']);
+    assert.deepEqual(events.map((event) => event.split(':')[0]), [
+      'start', 'start', 'start', 'start', 'end', 'end', 'end', 'end',
+    ]);
   });
 
   it('項目には、フィードのエントリー・README・ttl を書き、processed_at は送信の後に書く', async () => {
@@ -227,7 +246,11 @@ describe('処理の順番', () => {
   it('SQS への送信が失敗したら、processed_at を書かずにエラーにする', async () => {
     const result = await run({ items: [STAR], sqs: async () => { throw new Error('ServiceUnavailable'); } });
     assert.ok(result.error instanceof Error);
-    assert.deepEqual(result.calls, [`get:${STAR.id}`, `readme:${README_URL}`, `update:${STAR.id}`, `sqs:${STAR.id}`]);
+    assert.deepEqual(result.calls, [
+      `get:${STAR.id}`,
+      `readme:${DOT_GITHUB_README_URL}`, `readme:${README_URL}`,
+      `update:${STAR.id}`, `sqs:${STAR.id}`,
+    ]);
   });
 });
 
@@ -303,6 +326,86 @@ describe('HTML コメントの除去', () => {
   });
 });
 
+describe('README を探す順番', () => {
+  const ok = (text: string) => (): Response => new Response(text);
+  const forbidden = (): Response => new Response('Forbidden', { status: 403 });
+
+  const requestedPaths = (result: Result): string[] =>
+    result.calls
+      .filter((call) => call.startsWith('readme:'))
+      .map((call) => call.replace(`readme:${README_BASE_URL}`, ''));
+
+  const search = async (files: Record<string, () => Response>): Promise<Result> =>
+    await run({ items: [STAR], readme: repositoryOf(files) });
+
+  const PRIMARY_PATHS = ['.github/README.md', 'README.md'];
+
+  it('.github/README.md と README.md の両方があれば、.github/README.md を使う', async () => {
+    const result = await search({ '.github/README.md': ok('dot github'), 'README.md': ok('root') });
+    assert.equal(sourceOf(result), 'dot github');
+    assert.deepEqual(requestedPaths(result), PRIMARY_PATHS);
+  });
+
+  for (const [path, other] of [PRIMARY_PATHS, PRIMARY_PATHS.toReversed()]) {
+    it(`${path} だけがあれば、それを使い、残りの候補を取得しない`, async () => {
+      const result = await search({ [path]: ok('found') });
+      assert.equal(sourceOf(result), 'found');
+      assert.deepEqual(requestedPaths(result), PRIMARY_PATHS);
+    });
+
+    it(`${other} の取得に失敗しても、${path} があれば使う`, async () => {
+      const result = await search({ [path]: ok('found'), [other]: forbidden });
+      assert.equal(sourceOf(result), 'found');
+      assert.deepEqual(requestedPaths(result), PRIMARY_PATHS);
+    });
+
+    it(`${path} が 404 で、${other} の取得に失敗したら、残りの候補を取得せずに README なしで送る`, async () => {
+      const result = await search({ [other]: forbidden, 'README.rst': ok('rst') });
+      assert.equal(sourceOf(result), undefined);
+      assert.deepEqual(requestedPaths(result), PRIMARY_PATHS);
+      assert.equal(result.messages.length, 1);
+    });
+  }
+
+  for (const [index, path] of FALLBACK_PATHS.entries()) {
+    it(`どちらも 404 なら、残りの候補から探し、${path} より優先順位の高いものがなければ ${path} を使う`, async () => {
+      const files = Object.fromEntries(FALLBACK_PATHS.slice(index).map((name) => [name, ok(name)]));
+      const result = await search(files);
+      assert.equal(sourceOf(result), path);
+      assert.deepEqual(requestedPaths(result), [...PRIMARY_PATHS, ...FALLBACK_PATHS]);
+    });
+  }
+
+  it('残りの候補の一部の取得に失敗しても、見つかったものを使う', async () => {
+    const result = await search({ 'readme.md': forbidden, 'README.rst': ok('rst') });
+    assert.equal(sourceOf(result), 'rst');
+  });
+
+  for (const path of ['.github/README.md', 'readme.md']) {
+    it(`使うと決めた ${path} に中身がなければ、ほかの候補を使わずに README なしで送る`, async () => {
+      const lower = path === 'readme.md' ? 'README.rst' : 'README.md';
+      const result = await search({ [path]: ok('<!-- x -->\n'), [lower]: ok('lower') });
+      assert.equal(sourceOf(result), undefined);
+      assert.equal(result.messages.length, 1);
+      assert.deepEqual(result.warnings, []);
+    });
+  }
+
+  it('すべての候補が 404 なら、リポジトリの URL をログに出し、README なしで送る', async () => {
+    const result = await search({});
+    assert.equal(sourceOf(result), undefined);
+    assert.equal(result.messages.length, 1);
+    assert.deepEqual(result.warnings, ['No README found: https://github.com/owner/repo']);
+  });
+
+  it('残りの候補の一部の取得に失敗し、ほかが 404 なら、見つからなかったというログは出さない', async () => {
+    const result = await search({ 'README.rst': forbidden });
+    assert.equal(sourceOf(result), undefined);
+    assert.equal(result.messages.length, 1);
+    assert.ok(!result.warnings.some((warning) => warning.startsWith('No README found')));
+  });
+});
+
 describe('README を取得できなくても、README なしで送る', () => {
   const failing = [
     ['README がない', async () => new Response('Not Found', { status: 404 })],
@@ -319,11 +422,11 @@ describe('README を取得できなくても、README なしで送る', () => {
 });
 
 describe('README の取得のリトライ', () => {
-  const countOf = (result: Result): number => result.calls.filter((call) => call.startsWith('readme:')).length;
+  const countOf = (result: Result): number => result.calls.filter((call) => call === `readme:${README_URL}`).length;
 
-  const sequence = (...responses: (() => Response)[]): () => Promise<Response> => {
+  const sequence = (...responses: (() => Response)[]): (url: string) => Promise<Response> => {
     let index = 0;
-    return async () => responses[Math.min(index++, responses.length - 1)]();
+    return repositoryOf({ [README_PATH]: () => responses[Math.min(index++, responses.length - 1)]() });
   };
 
   it('5xx なら、リトライして取得する', async () => {

@@ -27,6 +27,8 @@ MessageGroupIdをキューごとに固定して全体の順序を保つため、
 
 - README と記事の本文は、フィードのエントリーに紐づくため Subscriber が取得する
 - Subscriber の Timeout は5分より短くする。GitHub の Subscriber は5分おきに動き、実行が重なると同じ新着を2回送りうる。FIFO の重複排除の期間は5分間のため、二重に投稿されることがある
+- README を GitHub REST API で取得しないのは、認証なしでは IP アドレスごとの回数制限に、ほかの利用者の分でかかるおそれがあり、認証するとトークンの管理が増えるため。`No README found` のログが多ければ見直す
+- README が symlink のときは、`raw.githubusercontent.com` がリンク先のパスだけを返し、そのパスが紹介文と総括の材料になる。これは受け入れる
 - GitHub の絞り込み（`GH_TITLE_IGNORE_REGEXP` など）は Notifier で行う。投稿しないイベントでも README を取得することは受け入れる
 
 ### CloudWatchアラーム
