@@ -7,8 +7,9 @@
       "addLabels": ["javascript"]
     },
     {
-      "description": "mise.toml の Node.js のバージョンに合わせるため",
+      "description": "mise.toml の Node.js と major バージョンを合わせるため",
       "matchPackageNames": ["@types/node"],
+      "matchUpdateTypes": ["major"],
       "enabled": false
     },
     {
