@@ -33,9 +33,12 @@ jobs:
           persist-credentials: false
       - &setup-node
         name: Setup Node.js
-        uses: actions/setup-node@v7.2.0
+        uses: jdx/mise-action@v5.6.0
         with:
-          node-version-file: "mise.toml"
+          version: v2026.12.7
+          sha256: 76af7c63ab8c198f9a3e071839b6b3d1b68697d39e99b9af7d3b3c103abefc1d
+          install_args: node
+          cache: false
       # npm のキャッシュ（~/.npm）ではなく node_modules 自体をキャッシュする。
       # ヒットすれば npm ci を丸ごと飛ばせるため、ランナーが遅いときも npm ci で時間を使わない
       - &restore-node-modules
@@ -50,7 +53,7 @@ jobs:
             hatebu/notifier/node_modules
             hatebu/subscriber/node_modules
           # restore-keys は付けない。npm ci は node_modules を消してから入れ直すため、部分一致で復元しても転送が無駄になる
-          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', '**/package-lock.json') }}
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '**/package-lock.json') }}
       - &make-setup
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: make setup

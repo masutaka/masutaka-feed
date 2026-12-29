@@ -28,9 +28,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup Node.js
-        uses: actions/setup-node@v7.2.0
+        uses: jdx/mise-action@v5.6.0
         with:
-          node-version-file: "mise.toml"
+          version: v2026.12.7
+          sha256: 76af7c63ab8c198f9a3e071839b6b3d1b68697d39e99b9af7d3b3c103abefc1d
+          install_args: node
+          cache: false
       - run: make build
         env:
           npm_config_ignore_scripts: "true"
