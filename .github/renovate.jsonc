@@ -1,0 +1,24 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>masutaka/renovate-config"],
+  "packageRules": [
+    {
+      "matchManagers": ["npm"],
+      "addLabels": ["javascript"]
+    },
+    {
+      "description": "mise.toml の Node.js と major バージョンを合わせるため",
+      "matchPackageNames": ["@types/node"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "groupName": "aws-sdk",
+      "matchPackageNames": ["@aws-sdk/**", "@types/aws-*"]
+    },
+    {
+      "groupName": "eslint",
+      "matchPackageNames": ["eslint", "@eslint/**", "@stylistic/eslint-plugin", "@typescript-eslint/**"]
+    }
+  ]
+}

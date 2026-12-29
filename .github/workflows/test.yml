@@ -35,7 +35,7 @@ jobs:
         name: Setup Node.js
         uses: actions/setup-node@v7.2.0
         with:
-          node-version-file: ".tool-versions"
+          node-version-file: "mise.toml"
       # npm のキャッシュ（~/.npm）ではなく node_modules 自体をキャッシュする。
       # ヒットすれば npm ci を丸ごと飛ばせるため、ランナーが遅いときも npm ci で時間を使わない
       - &restore-node-modules
@@ -50,7 +50,7 @@ jobs:
             hatebu/notifier/node_modules
             hatebu/subscriber/node_modules
           # restore-keys は付けない。npm ci は node_modules を消してから入れ直すため、部分一致で復元しても転送が無駄になる
-          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', '**/package-lock.json') }}
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', '**/package-lock.json') }}
       - &make-setup
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: make setup

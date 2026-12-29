@@ -10,7 +10,7 @@ max_tries=3
 
 # コミット済みの変更は見ない。CI が確かめるうえ、会話だけのターンでも毎回 lint と test を待つことになるため
 changed=$(git status --porcelain --untracked-files=all -- \
-  '*.ts' '*.js' '*.mjs' '*.json' '*Makefile' '.tool-versions')
+  '*.ts' '*.js' '*.mjs' '*.json' '*Makefile' 'mise.toml')
 if [ -z "$changed" ]; then
   rm -f "$tries_file"
   exit 0
