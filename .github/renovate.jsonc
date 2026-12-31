@@ -1,7 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>masutaka/renovate-config"],
-  // PR が同じ日に集中しないよう、リポジトリごとに日を分けている
   "schedule": ["* * 9 * *"],
   "packageRules": [
     {
